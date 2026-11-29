@@ -91,19 +91,27 @@ A subagent conversation MUST stay out of orchestrator mode. Its prompt MUST NOT 
 - **THEN** the gate does not filter the call
 
 ### Requirement: Orchestrator mode prompt
-The system MUST include the orchestrator-mode prompt section in every conversation that can hold the mode, whatever the mode state is, while the module is loaded. The section MUST begin with a state header that names the active state. With the mode on, the header MUST state that the gate is on and blocked tools stay blocked. With the mode off, the header MUST state that the gate is off, that the orchestrator holds write tools, and that delegation stays the preferred style, not a necessity. The body below the header MUST stay 1 canonical text for both states. Lines of the body whose claims hold only while the gate is on apply under the on-state header. The section MUST direct the orchestrator to read and delegate, and never change files itself. It MUST direct the orchestrator to set an explicit, task-specific `tools` grant on every subagent spawn, including read-only tasks, and to include `codemode` in that grant. Each brief MUST state whether the child may change files and which paths it may touch. The section MUST preserve the host failure rule: retry a task-level failure at most once on the same model, but stop and report a model or provider failure.
+The system MUST include the orchestrator-mode prompt section in every conversation that can hold the mode, whatever the mode state is, while the module is loaded. The section MUST hold 1 fixed text. It MUST NOT hold a state header, an on-state header text, or an off-state header text. That 1 text MUST bind in both states. It MUST describe the delegation workflow and MUST NOT state which tools the caller holds, whether the gate is on or off, or whether the mode is on or off. The section MUST direct the orchestrator to read and delegate, and never change files itself. It MUST direct the orchestrator to set an explicit, task-specific `tools` grant on every subagent spawn, including read-only tasks, and to include `codemode` in that grant. Each brief MUST state whether the child may change files and which paths it may touch. The section MUST preserve the host failure rule: retry a task-level failure at most once on the same model, but stop and report a model or provider failure.
 
 #### Scenario: Prompt section is enabled
 - **WHEN** the conversation has orchestrator mode on
-- **THEN** its prompt includes the orchestrator-mode section, and the state header states that the gate is on and blocked tools stay blocked
+- **THEN** its prompt includes the orchestrator-mode section, and that section holds no state header
 
 #### Scenario: Prompt section is disabled
 - **WHEN** the conversation has orchestrator mode off
-- **THEN** its prompt includes the orchestrator-mode section, and the state header states that the gate is off, that the orchestrator holds write tools, and that delegation stays the preferred style
+- **THEN** its prompt includes the orchestrator-mode section, and that section holds no state header, states no gate state, and states no tool inventory
 
 #### Scenario: One canonical body
 - **WHEN** the section renders with the mode on or with the mode off
-- **THEN** the body below the state header is the same text
+- **THEN** the section holds 1 and the same text, with no header above it
+
+#### Scenario: The text names no state
+- **WHEN** the section renders
+- **THEN** no line states that the gate is on or off, that the mode is on or off, or which tools the caller holds
+
+#### Scenario: The delegation rules bind in both states
+- **WHEN** the conversation has the mode on, or has the mode off
+- **THEN** the orchestrator reads and delegates, and changes no file itself
 
 #### Scenario: Subagent calls omit the tools argument
 - **WHEN** the orchestrator calls the subagent tool with `send`, `stop`, or `status`
@@ -130,10 +138,10 @@ The system MUST include the orchestrator-mode prompt section in every conversati
 - **THEN** the orchestrator stops and reports the failure without retrying the work on another model
 
 ### Requirement: Simplified Technical English for delegated communication
-While orchestrator mode is on, the `orchestrator_mode` prompt section MUST tell the orchestrator to write each brief to a subagent in ASD-STE100 and ask for the report in the same style. The section MUST NOT restate Pi Pocket's own Simplified Technical English rules or replace the core `subagents` or `guidelines` sections. Simplified Technical English applies only to text between agents. The orchestrator MUST answer the person in normal English and reduce the reports into that answer.
+The `orchestrator_mode` prompt section MUST tell the orchestrator to write each brief to a subagent in ASD-STE100 and ask for the report in the same style. The section MUST NOT restate Pi Pocket's own Simplified Technical English rules or replace the core `subagents` or `guidelines` sections. Simplified Technical English applies only to text between agents. The orchestrator MUST answer the person in normal English and reduce the reports into that answer. These rules bind in both mode states.
 
 #### Scenario: Brief and report use Simplified Technical English
-- **WHEN** the orchestrator delegates work while mode is on
+- **WHEN** the orchestrator delegates work
 - **THEN** it writes the brief in Simplified Technical English and asks for the report in Simplified Technical English
 
 #### Scenario: Person receives a normal English summary
@@ -199,7 +207,7 @@ While orchestrator mode is on, the system MUST NOT change the `model`, `tools`, 
 - **THEN** the module leaves `model` absent
 
 ### Requirement: Delegated child tool grant
-While orchestrator mode is on, the orchestrator MUST be able to grant a child tools beyond the mode's allowlist. Each spawn MUST include only tools needed for that task, and the grant MUST be limited to tools available to the parent. If later work needs a different grant, the orchestrator MUST spawn a new child because `send` cannot change an existing child's grant.
+The orchestrator MUST be able to grant a child tools beyond the set that the mode allows. Each spawn MUST include only tools needed for that task, and the grant MUST be limited to tools available to the parent. If later work needs a different grant, the orchestrator MUST spawn a new child because `send` cannot change an existing child's grant.
 
 #### Scenario: A child receives a wider tool grant
 - **WHEN** the orchestrator supplies a task-specific grant wider than the mode's allowlist
@@ -214,7 +222,7 @@ While orchestrator mode is on, the orchestrator MUST be able to grant a child to
 - **THEN** the orchestrator spawns a new child with the needed grant instead of using `send` to change the grant
 
 ### Requirement: Cost-aware subagent model selection
-While orchestrator mode is on, the orchestrator-mode prompt section MUST direct the orchestrator to prefer the lowest-cost owner-allowed model capable of a delegated task. It MUST select a higher-cost model only for a task-specific capability reason. It MUST treat unknown price as unknown, not cheap, and choose such a model only when its capabilities justify the uncertainty. It MUST NOT select outside the owner's allowlist or invent a cheaper alternative when none is available.
+The orchestrator-mode prompt section MUST direct the orchestrator to prefer the lowest-cost owner-allowed model capable of a delegated task. It MUST select a higher-cost model only for a task-specific capability reason. It MUST treat unknown price as unknown, not cheap, and choose such a model only when its capabilities justify the uncertainty. It MUST NOT select outside the owner's allowlist or invent a cheaper alternative when none is available. These rules bind in both mode states.
 
 #### Scenario: Cheaper allowed model fits a simple task
 - **WHEN** the orchestrator delegates a simple task and one owner-allowed model has lower known input and output prices than another allowed model for that task
@@ -346,15 +354,6 @@ While orchestrator mode is on, a blocked call MUST be answered with a message th
 - **WHEN** the orchestrator calls a tool that is not built in and that declares the read-only annotation while the mode is on
 - **THEN** the call proceeds
 
-### Requirement: The prompt states the mode rule
-
-While orchestrator mode is on, the orchestrator prompt section MUST state that the mode offers read-only tools only and that a step which needs another tool goes into the tools grant of a subagent. The section MUST NOT list the blocked tool names.
-
-#### Scenario: The rule is in the prompt
-
-- **WHEN** orchestrator mode is on
-- **THEN** the prompt states the rule and the destination of a step that needs another tool
-
 ### Requirement: Built-in tool inventory matches the host
 The module MUST keep its built-in tool inventory equal to the host's `BUILT_IN_TOOLS` set, exact in both directions. A difference MUST fail `scripts/check.sh`. A run that finds 0 names MUST fail, and a host file without the anchor MUST fail. The copy stays, because no public extension API exposes the built-in tool names.
 
@@ -371,7 +370,7 @@ The module MUST keep its built-in tool inventory equal to the host's `BUILT_IN_T
 - **THEN** the check names each missing name in each direction, and `scripts/check.sh` exits non-zero
 
 ### Requirement: A logical wave is a completion barrier
-While orchestrator mode is on, the orchestrator MUST wait for each work unit in the current logical wave to return a terminal outcome. It MUST reduce and verify those outcomes before dispatching a later wave.
+The orchestrator MUST wait for each work unit in the current logical wave to return a terminal outcome. It MUST reduce and verify those outcomes before dispatching a later wave. This rule binds in both mode states.
 
 #### Scenario: Every work unit returned
 - **WHEN** every work unit in the current logical wave has returned a terminal outcome
@@ -504,7 +503,7 @@ While orchestrator mode is on, the message that blocks a spawn without an explic
 - **THEN** the message directs the caller to set `tools` to a non-empty list of exact tool names
 
 ### Requirement: Wave dispatch as a codemode script
-While orchestrator mode is on, the orchestrator MUST dispatch a wave with 2 or more steps as 1 codemode script that spawns every child of that wave. A wave with 1 step MUST stay a plain spawn call. The dependency graph and wave order MUST remain prose in conversation context. A wave script MUST NOT wait for the terminal outcome of a child, because spawn returns at once and the script ends.
+The orchestrator MUST dispatch a wave with 2 or more steps as 1 codemode script that spawns every child of that wave. A wave with 1 step MUST stay a plain spawn call. The dependency graph and wave order MUST remain prose in conversation context. A wave script MUST NOT wait for the terminal outcome of a child, because spawn returns at once and the script ends. These rules bind in both mode states.
 
 #### Scenario: A wave holds 2 or more steps
 - **WHEN** the orchestrator dispatches a wave that holds 2 or more steps
