@@ -201,6 +201,8 @@ const BUILT_IN_TOOL_NAMES = new Set([
     "design_export",
     "design_system",
     "relay_reply",
+    "ui",
+    "antigravity",
 ]);
 
 function isBlockedByMode(toolName: string): boolean {
