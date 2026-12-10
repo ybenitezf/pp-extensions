@@ -1,0 +1,900 @@
+/**
+ * Books the time of Pi Pocket sessions into the owner's self-hosted Kimai as timesheet entries.
+ *
+ * What it does: it listens to runs and messages, measures the activity of each session, and books one Kimai
+ * timesheet entry per activity block, with the repository, the branch, and the FIZZY card and Gitea issue
+ * references of the block as the description. One owner route answers the day's digest, at
+ * /api/x/kimai-time-tracker/digest. It installs no tool and no command.
+ *
+ * What it tracks: only sessions whose working folder is a git repository with a remote under the `ai2iu`
+ * organization on `git.ai2iu.com`. Every other folder produces no record. To find them, the module runs `git`
+ * on the server. It talks HTTPS to Kimai (the owner's `kimai_url`, by default https://tracking.ai2iu.com) as the
+ * owner, and only timesheet fields leave the machine: begin, end, project, activity, and the description. The
+ * Kimai token is a secret setting (`kimai_token`) and never leaves the server.
+ *
+ * `dry_run` is on by default: the module records what it would post, with the same fields, in its day documents,
+ * and posts nothing until the owner turns that setting off.
+ */
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import {
+    defineDoc,
+    defineDocFamily,
+    defineExtension,
+    hook,
+    ToolTask,
+} from "@earendil-works/pi-durable";
+import type { ConversationId, DocumentReader, HookApi, ToolHookCall, Tx } from "@earendil-works/pi-durable";
+import type { Host, Web, WebRequest } from "./_pocket.d.ts";
+
+// ─── The repository-to-project table (spec: the mapping rule (c)) ────────────────────────────────────────────
+
+const DEFAULT_PROJECT = "Ai2iu-OCR-MVP";
+const REPO_PROJECTS: Record<string, string> = {
+    "api-gateway": "Ai2iu-OCR-MVP",
+    "ai-api-core": "Ai2iu-OCR-MVP",
+    "ocr-api": "Ai2iu-OCR-MVP",
+    "ai-event-flow-orchestrator": "Ai2iu-OCR-MVP",
+    "event-manager": "Ai2iu-OCR-MVP",
+    "infraestructure": "Ai2iu-Infrastructure",
+    "infraestructure-aws": "Ai2iu-Infrastructure",
+    "api-validate-files": "Ai2iu-Infrastructure",
+    "valkey-backup-sidecar": "Ai2iu-Infrastructure",
+    "ai2pm": "Ai2iu-Infrastructure",
+};
+
+// ─── The 2 durable documents ─────────────────────────────────────────────────────────────────────────────────
+
+type BlockState = "open" | "buffered" | "queued" | "posted" | "dry";
+
+type Block = {
+    /** Stable id of the block: session and begin time. Also the idempotency key of its Kimai entry. */
+    id: string;
+    session: number;
+    repo: string;
+    branch: string;
+    begin: number;
+    end: number;
+    refs: string[];
+    state: BlockState;
+    project?: string;
+    activity?: string;
+    note?: string;
+    description?: string;
+    kimaiId?: number;
+};
+
+type DayValue = { blocks: Block[]; failedNotice?: string };
+
+const DayDoc = defineDocFamily<DayValue, string>({
+    kind: "x.kimai-time-tracker.day",
+    version: 1,
+    scope: "session",
+    family: true,
+    checkpointWhen: () => true,
+    initial: (_day: string) => ({ blocks: [] }),
+});
+
+type IdsValue = {
+    projects: { id: number; name: string }[];
+    activities: { id: number; name: string; project: number | null; visible: boolean }[];
+    at: number;
+};
+
+const IdsDoc = defineDoc<IdsValue>({
+    kind: "x.kimai-time-tracker.ids",
+    version: 1,
+    scope: "session",
+    checkpointWhen: () => true,
+    initial: () => ({ projects: [], activities: [], at: 0 }),
+});
+
+// The web and host of this version, set while the module loads and read by the hook and the route.
+let currentHost: Host | undefined;
+let currentWeb: Web | undefined;
+
+// ─── Settings ──────────────────────────────────────────────────────────────────────────────────────────────
+
+type KimaiSettings = {
+    url: string;
+    user: string;
+    token: string;
+    gapMinutes: number;
+    minMinutes: number;
+    dry: boolean;
+};
+
+/** The 6 settings, with their defaults. `undefined` while url, user, or token is not set: capture nothing, call nothing. */
+function readSettings(): KimaiSettings | undefined {
+    const web = currentWeb;
+    if (web === undefined || typeof web.setting !== "function") {
+        return undefined;
+    }
+    const url = web.setting("kimai_url");
+    const user = web.setting("kimai_user");
+    const token = web.setting("kimai_token");
+    if (
+        typeof url !== "string" ||
+        typeof user !== "string" ||
+        typeof token !== "string" ||
+        url.trim() === "" ||
+        user.trim() === "" ||
+        token === ""
+    ) {
+        return undefined;
+    }
+    const minutes = (name: string, dflt: number): number => {
+        const value = web.setting(name);
+        return typeof value === "number" && value >= 1 ? value : dflt;
+    };
+    return {
+        url: url.trim().replace(/\/+$/, ""),
+        user: user.trim(),
+        token,
+        gapMinutes: minutes("gap_minutes", 10),
+        minMinutes: minutes("min_block_minutes", 15),
+        dry: web.setting("dry_run") !== false,
+    };
+}
+
+// ─── The billable check (task 2.1) ──────────────────────────────────────────────────────────────────────────
+
+const run = promisify(execFile);
+const AI2IU_REMOTE = /git\.ai2iu\.com[\/:]ai2iu\/(\S+?)(?:\.git)?(?=\s|$)/;
+const repoByFolder = new Map<string, { repo: string; branch: string } | null>();
+
+/**
+ * A folder is billable when a remote URL matches `git.ai2iu.com[/:]ai2iu/`. The repository name is the segment
+ * after `ai2iu/` without `.git`; the branch comes from `git branch --show-current`. The verdict is cached per
+ * folder path: it is a derivation, not tracked time, so a restart recomputes it without loss. Exported so a
+ * check can call it.
+ */
+export async function repoAt(cwd: string): Promise<{ repo: string; branch: string } | undefined> {
+    if (repoByFolder.has(cwd)) {
+        return repoByFolder.get(cwd) ?? undefined;
+    }
+    let info: { repo: string; branch: string } | null = null;
+    try {
+        const remotes = await run("git", ["-C", cwd, "remote", "-v"], { timeout: 5000 });
+        const match = AI2IU_REMOTE.exec(String(remotes.stdout));
+        if (match !== null) {
+            const branch = await run("git", ["-C", cwd, "branch", "--show-current"], { timeout: 5000 });
+            info = { repo: match[1], branch: String(branch.stdout).trim() };
+        }
+    } catch {
+        info = null;
+    }
+    repoByFolder.set(cwd, info);
+    return info ?? undefined;
+}
+
+// ─── Evidence extraction (task 2.2) ─────────────────────────────────────────────────────────────────────────
+
+/**
+ * The references of a session's text: `FIZZY-<number>` cards, Gitea issue references `repo#42`, and a bare
+ * `#42` in the repository's context, which becomes `repo#42`. Exported so a check can call it.
+ */
+export function extractRefs(branch: string, texts: readonly string[], repo: string): string[] {
+    const corpus = `${branch}\n${texts.join("\n")}`;
+    const refs: string[] = [];
+    const seen = new Set<string>();
+    const add = (ref: string): void => {
+        if (!seen.has(ref)) {
+            seen.add(ref);
+            refs.push(ref);
+        }
+    };
+    for (const match of corpus.matchAll(/\bFIZZY-(\d+)\b/g)) {
+        add(`FIZZY-${match[1]}`);
+    }
+    for (const match of corpus.matchAll(/(?:^|[^A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9_.-]*)#(\d+)\b/g)) {
+        add(`${match[1]}#${match[2]}`);
+    }
+    for (const match of corpus.matchAll(/(?:^|[^A-Za-z0-9_.-])#(\d+)\b/g)) {
+        add(`${repo}#${match[1]}`);
+    }
+    return refs;
+}
+
+// ─── In-memory capture state (never written from a listener: listeners have no commit) ──────────────────────
+
+const MAX_CONVERSATIONS = 2000;
+const MAX_TEXTS = 100;
+const convToSession = new Map<number, number>();
+const sessionTicks = new Map<number, number[]>();
+const sessionTexts = new Map<number, { at: number; text: string }[]>();
+// The blocks whose posting runs right now, so two writers never post the same block twice.
+const postingLock = new Set<string>();
+let idsStale = false;
+let lastFoldDay = "";
+
+function mapConversation(conversationId: number, session: number): void {
+    if (conversationId !== session) {
+        convToSession.set(conversationId, session);
+    }
+    if (convToSession.size > MAX_CONVERSATIONS) {
+        const oldest = convToSession.keys().next().value;
+        if (typeof oldest === "number") {
+            convToSession.delete(oldest);
+        }
+    }
+}
+
+function sessionOf(conversationId: number): number {
+    return convToSession.get(conversationId) ?? conversationId;
+}
+
+function tick(session: number, at: number): void {
+    const ticks = sessionTicks.get(session);
+    if (ticks === undefined) {
+        sessionTicks.set(session, [at]);
+    } else {
+        ticks.push(at);
+    }
+}
+
+function note(session: number, at: number, text: string): void {
+    const texts = sessionTexts.get(session) ?? [];
+    texts.push({ at, text: text.slice(0, 2000) });
+    if (texts.length > MAX_TEXTS) {
+        texts.splice(0, texts.length - MAX_TEXTS);
+    }
+    sessionTexts.set(session, texts);
+}
+
+function dropSession(session: number): void {
+    sessionTicks.delete(session);
+    sessionTexts.delete(session);
+    convToSession.delete(session);
+    for (const [conversation, mapped] of convToSession) {
+        if (mapped === session) {
+            convToSession.delete(conversation);
+        }
+    }
+}
+
+// ─── Days and times ────────────────────────────────────────────────────────────────────────────────────────
+
+function dayKey(ms: number): string {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/** Kimai takes a local datetime without a timezone and reads it in the user's timezone. */
+function kimaiTime(ms: number): string {
+    const d = new Date(ms);
+    const p = (n: number): string => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+// ─── The Kimai REST client ──────────────────────────────────────────────────────────────────────────────────
+
+const KIMAI_TIMEOUT_MS = 15_000;
+
+async function kimai<T>(s: KimaiSettings, path: string, init?: { method?: string; body?: string }): Promise<T | undefined> {
+    const response = await fetch(`${s.url}${path}`, {
+        method: init?.method ?? "GET",
+        body: init?.body,
+        headers: { "Content-Type": "application/json", "X-AUTH-USER": s.user, "X-AUTH-TOKEN": s.token },
+        signal: AbortSignal.timeout(KIMAI_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+        throw new Error(`Kimai ${path} answered ${response.status}`);
+    }
+    const text = await response.text();
+    if (text === "") {
+        return undefined;
+    }
+    return JSON.parse(text) as T;
+}
+
+/** A Kimai collection, paged through with a large page size. */
+async function kimaiRows(s: KimaiSettings, path: string): Promise<Record<string, unknown>[]> {
+    const rows: Record<string, unknown>[] = [];
+    for (let page = 1; page <= 50; page += 1) {
+        const part = await kimai<unknown>(s, `${path}${path.includes("?") ? "&" : "?"}page=${page}&size=100`);
+        if (!Array.isArray(part)) {
+            break;
+        }
+        rows.push(...(part as Record<string, unknown>[]));
+        if (part.length < 100) {
+            break;
+        }
+    }
+    return rows;
+}
+
+// ─── The mapping rules (task 4.1) ──────────────────────────────────────────────────────────────────────────
+
+type Mapping = { projectId: number; projectName: string; activityId: number; activityName: string; note?: string };
+
+function projectNamed(ids: IdsValue, name: string): { id: number; name: string } | undefined {
+    return ids.projects.find((p) => p.name === name);
+}
+
+function firstActivityOf(ids: IdsValue, projectId: number): { id: number; name: string } | undefined {
+    return ids.activities.find((a) => a.visible && a.project === projectId);
+}
+
+/**
+ * The fixed order of the spec: (a) a FIZZY card reference, (b) a Gitea issue reference of the repository's
+ * project, (c) the repository table, (d) any available activity of the table's project, or of the default
+ * project for an unknown repository, with the no-card note. A rule that resolves nothing falls through.
+ */
+function mapBlock(ids: IdsValue, block: Block): Mapping | undefined {
+    // (a) a FIZZY card reference: the activity whose name carries it.
+    for (const ref of block.refs) {
+        if (/^FIZZY-\d+$/.test(ref)) {
+            const card = ids.activities.find((a) => a.visible && a.name.includes(ref));
+            if (card !== undefined) {
+                const project =
+                    card.project === null
+                        ? projectNamed(ids, REPO_PROJECTS[block.repo] ?? DEFAULT_PROJECT)
+                        : ids.projects.find((p) => p.id === card.project);
+                if (project !== undefined) {
+                    return {
+                        projectId: project.id,
+                        projectName: project.name,
+                        activityId: card.id,
+                        activityName: card.name,
+                    };
+                }
+            }
+        }
+    }
+
+    const tableProject = REPO_PROJECTS[block.repo];
+    const tableId = tableProject === undefined ? undefined : projectNamed(ids, tableProject)?.id;
+
+    // (b) a Gitea issue reference: an activity of the repository's project whose name carries it.
+    if (tableId !== undefined) {
+        for (const ref of block.refs) {
+            const issue = /#(\d+)$/.exec(ref);
+            if (issue !== null) {
+                const found = ids.activities.find(
+                    (a) => a.visible && a.project === tableId && a.name.includes(`#${issue[1]}`),
+                );
+                if (found !== undefined) {
+                    return {
+                        projectId: tableId,
+                        projectName: tableProject!,
+                        activityId: found.id,
+                        activityName: found.name,
+                    };
+                }
+            }
+        }
+    }
+
+    // (c) the repository table: the activity named like the repository in that project, else its first activity.
+    if (tableId !== undefined) {
+        const like = ids.activities.find(
+            (a) => a.visible && a.project === tableId && a.name.toLowerCase().includes(block.repo.toLowerCase()),
+        );
+        const found = like ?? firstActivityOf(ids, tableId);
+        if (found !== undefined) {
+            return { projectId: tableId, projectName: tableProject!, activityId: found.id, activityName: found.name };
+        }
+    }
+
+    // (d) the fallback: any available activity of the table's project, or of the default project, with the note.
+    const fallback = projectNamed(ids, tableProject ?? DEFAULT_PROJECT);
+    if (fallback === undefined) {
+        return undefined;
+    }
+    const found = firstActivityOf(ids, fallback.id) ?? ids.activities.find((a) => a.visible && a.project === null);
+    if (found === undefined) {
+        return undefined;
+    }
+    return {
+        projectId: fallback.id,
+        projectName: fallback.name,
+        activityId: found.id,
+        activityName: found.name,
+        note: "no card matched",
+    };
+}
+
+function describe(block: Block, mapping: Mapping): string {
+    const refs = block.refs.join(", ");
+    return `[kimai-time-tracker] ${block.repo} @ ${block.branch}${refs === "" ? "" : ` — ${refs}`}${mapping.note === undefined ? "" : ` (${mapping.note})`}`.slice(0, 250);
+}
+
+// ─── The two writers: the hook's task runtime, and a digest request ─────────────────────────────────────────
+
+/** A commit context, as both writers give it. */
+type Ctx = Parameters<HookApi["memo"]>[2];
+
+/** The runtime that Pi Durable passes to each hook beyond the public `HookApi` type: it also has `commit`. */
+type HookRuntime = HookApi & {
+    commit?(change: (tx: Tx, current: unknown) => Promise<void> | void, context: Ctx): Promise<void>;
+};
+
+type Intent = {
+    day: string;
+    block: string;
+    begin: string;
+    end: string;
+    project: number;
+    activity: number;
+    description: string;
+};
+
+type Writer = {
+    readDay(day: string): Promise<Readonly<DayValue> | undefined>;
+    readIds(): Promise<Readonly<IdsValue> | undefined>;
+    changeDay<T>(day: string, apply: (doc: DayValue) => T): Promise<T>;
+    changeIds<T>(apply: (ids: IdsValue) => T): Promise<T>;
+    memoIntent(intent: Intent): Promise<void>;
+};
+
+function hookWriter(api: HookRuntime, context: Ctx): Writer {
+    const commit = api.commit;
+    return {
+        readDay: (day) => api.snapshot(DayDoc, day, context),
+        readIds: () => api.snapshot(IdsDoc, context),
+        changeDay: async <T>(day: string, apply: (doc: DayValue) => T): Promise<T> => {
+            let out: T | undefined;
+            await commit!(
+                async (tx) => {
+                    out = apply(await tx.doc(DayDoc, day, day));
+                    return undefined;
+                },
+                context,
+            );
+            return out as T;
+        },
+        changeIds: async <T>(apply: (ids: IdsValue) => T): Promise<T> => {
+            let out: T | undefined;
+            await commit!(
+                async (tx) => {
+                    out = apply(await tx.doc(IdsDoc));
+                    return undefined;
+                },
+                context,
+            );
+            return out as T;
+        },
+        memoIntent: async (intent) => {
+            await api.memo("kimai-intent", intent, context);
+        },
+    };
+}
+
+function routeWriter(request: WebRequest): Writer {
+    return {
+        readDay: (day) => request.snapshot(DayDoc, day, request.context),
+        readIds: () => request.snapshot(IdsDoc, request.context),
+        changeDay: <T>(day: string, apply: (doc: DayValue) => T): Promise<T> =>
+            request.commit(async (tx) => apply(await tx.doc(DayDoc, day, day))),
+        changeIds: <T>(apply: (ids: IdsValue) => T): Promise<T> =>
+            request.commit(async (tx) => apply(await tx.doc(IdsDoc))),
+        // A request has no memo. A block that a crash left queued is covered by the read-back reconcile.
+        memoIntent: async () => {},
+    };
+}
+
+// ─── Ids resolution, posting, and notices (tasks 4.1 to 4.3, 5.2) ──────────────────────────────────────────
+
+async function resolveIds(writer: Writer, s: KimaiSettings): Promise<IdsValue> {
+    const cached = await writer.readIds();
+    if (cached !== undefined && cached.projects.length > 0 && !idsStale) {
+        return cached;
+    }
+    const projects = (await kimaiRows(s, "/api/projects"))
+        .map((p) => ({ id: Number(p.id), name: String(p.name ?? "") }))
+        .filter((p) => Number.isInteger(p.id) && p.id > 0 && p.name !== "");
+    const activities = (await kimaiRows(s, "/api/activities"))
+        .map((a) => ({
+            id: Number(a.id),
+            name: String(a.name ?? ""),
+            project: a.project === null || a.project === undefined ? null : Number(a.project),
+            visible: a.visible === undefined ? true : Boolean(a.visible),
+        }))
+        .filter((a) => Number.isInteger(a.id) && a.id > 0 && a.name !== "");
+    if (projects.length === 0) {
+        throw new Error("no Kimai projects came back");
+    }
+    idsStale = false;
+    const value = { projects, activities, at: Date.now() };
+    await writer.changeIds((ids) => {
+        ids.projects = value.projects;
+        ids.activities = value.activities;
+        ids.at = value.at;
+    });
+    return value;
+}
+
+/** A retry may have landed in Kimai before the posted marker was committed: adopt the match instead of posting again. */
+async function findEntry(
+    s: KimaiSettings,
+    block: Block,
+    mapping: Mapping,
+    description: string,
+): Promise<number | undefined> {
+    const begin = new Date(block.begin);
+    begin.setHours(0, 0, 0, 0);
+    const end = new Date(block.end);
+    end.setHours(23, 59, 59, 999);
+    const rows = await kimaiRows(
+        s,
+        `/api/timesheets?begin=${encodeURIComponent(kimaiTime(begin.getTime()))}&end=${encodeURIComponent(kimaiTime(end.getTime()))}`,
+    );
+    for (const row of rows) {
+        if (
+            Number(row.project) === mapping.projectId &&
+            Number(row.activity) === mapping.activityId &&
+            String(row.description ?? "") === description &&
+            new Date(String(row.begin)).getTime() === block.begin
+        ) {
+            return Number(row.id);
+        }
+    }
+    return undefined;
+}
+
+async function postBlock(writer: Writer, s: KimaiSettings, day: string, block: Block): Promise<void> {
+    const ids = await resolveIds(writer, s);
+    const found = mapBlock(ids, block);
+    if (found === undefined) {
+        throw new Error(`no Kimai project or activity for ${block.repo}`);
+    }
+    const description = describe(block, found);
+
+    if (s.dry) {
+        await writer.changeDay(day, (doc) => {
+            const b = doc.blocks.find((c) => c.id === block.id);
+            if (b !== undefined && b.state === "queued") {
+                b.state = "dry";
+                b.project = found.projectName;
+                b.activity = found.activityName;
+                b.note = found.note;
+                b.description = description;
+            }
+        });
+        return;
+    }
+
+    const existing = await findEntry(s, block, found, description);
+    if (existing !== undefined) {
+        await markPosted(writer, day, block.id, found, description, existing);
+        return;
+    }
+
+    // The intent memo before the POST: a replay of this task finds it and never posts a second time blindly.
+    await writer.memoIntent({
+        day,
+        block: block.id,
+        begin: kimaiTime(block.begin),
+        end: kimaiTime(block.end),
+        project: found.projectId,
+        activity: found.activityId,
+        description,
+    });
+    const created = await kimai<Record<string, unknown>>(s, "/api/timesheets", {
+        method: "POST",
+        body: JSON.stringify({
+            begin: kimaiTime(block.begin),
+            end: kimaiTime(block.end),
+            project: found.projectId,
+            activity: found.activityId,
+            description,
+        }),
+    });
+    await markPosted(writer, day, block.id, found, description, Number(created?.id));
+}
+
+async function markPosted(
+    writer: Writer,
+    day: string,
+    blockId: string,
+    found: Mapping,
+    description: string,
+    kimaiId: number,
+): Promise<void> {
+    await writer.changeDay(day, (doc) => {
+        const b = doc.blocks.find((c) => c.id === blockId);
+        if (b !== undefined && (b.state === "queued" || b.state === "posted")) {
+            b.state = "posted";
+            b.project = found.projectName;
+            b.activity = found.activityName;
+            b.note = found.note;
+            b.description = description;
+            if (Number.isInteger(kimaiId) && kimaiId > 0) {
+                b.kimaiId = kimaiId;
+            }
+        }
+    });
+}
+
+/** 1 notice for the day's first posting failure: the block stays queued and is retried on the next write. */
+async function noticeFailure(writer: Writer, day: string, error: unknown): Promise<void> {
+    const message = `kimai-time-tracker: a timesheet entry stayed queued: ${error instanceof Error ? error.message : String(error)}`;
+    try {
+        await writer.changeDay(day, (doc) => {
+            if (doc.failedNotice === undefined) {
+                doc.failedNotice = message;
+                if (typeof currentHost?.notice === "function") {
+                    currentHost.notice("error", message);
+                }
+            }
+        });
+    } catch {
+        // The notice is best effort; the block stays queued either way.
+    }
+}
+
+async function processQueuedDay(writer: Writer, s: KimaiSettings, day: string): Promise<void> {
+    const doc = await writer.readDay(day);
+    const queued = (doc?.blocks ?? []).filter((b) => b.state === "queued");
+    for (const block of queued) {
+        if (postingLock.has(block.id)) {
+            continue;
+        }
+        postingLock.add(block.id);
+        try {
+            await postBlock(writer, s, day, block);
+        } catch (error) {
+            await noticeFailure(writer, day, error);
+        } finally {
+            postingLock.delete(block.id);
+        }
+    }
+}
+
+/** Closes the open blocks of an ended day and flushes its buffer; a running day only retries its queued blocks. */
+async function flushDay(writer: Writer, s: KimaiSettings, day: string): Promise<void> {
+    const doc = await writer.readDay(day);
+    if (doc === undefined) {
+        return;
+    }
+    const ended = day !== dayKey(Date.now());
+    const pending = doc.blocks.some(
+        (b) => b.state === "queued" || (ended && (b.state === "open" || b.state === "buffered")),
+    );
+    if (!pending) {
+        return;
+    }
+    const minMs = s.minMinutes * 60_000;
+    await writer.changeDay(day, (d) => {
+        for (const b of d.blocks) {
+            if (b.state === "open" && ended) {
+                b.state = b.end - b.begin < minMs ? "buffered" : "queued";
+            } else if (b.state === "buffered" && ended) {
+                // The day has ended: even a short block posts, so no tracked time of the day is lost.
+                b.state = "queued";
+            }
+        }
+    });
+    await processQueuedDay(writer, s, day);
+}
+
+// ─── The fold: the afterTool hook is the durable writer (tasks 3.1 to 3.3) ─────────────────────────────────
+
+function refsFor(session: number, since: number, branch: string, repo: string): string[] {
+    const texts = sessionTexts.get(session) ?? [];
+    return extractRefs(branch, texts.filter((t) => t.at >= since).map((t) => t.text), repo);
+}
+
+async function fold(call: ToolHookCall, api: HookRuntime, context: Ctx): Promise<void> {
+    const s = readSettings();
+    const session = sessionOf(api.conversationId);
+    if (s === undefined) {
+        // Capture nothing and call nothing while url, user, or token is missing.
+        sessionTicks.delete(session);
+        return;
+    }
+
+    const now = Date.now();
+    const times = sessionTicks.get(session) ?? [];
+    sessionTicks.delete(session);
+    times.push(now);
+    try {
+        note(session, now, `${call.name} ${JSON.stringify(call.arguments ?? {})}`);
+    } catch {
+        note(session, now, call.name);
+    }
+
+    const host = currentHost;
+    if (host === undefined) {
+        return;
+    }
+    let cwd: string;
+    try {
+        // The parent session's folder, fresh each call: a subagent inherits it.
+        cwd = host.cwdOf(session as ConversationId);
+    } catch {
+        return;
+    }
+    const info = await repoAt(cwd);
+    if (info === undefined) {
+        // Not an Ai2iu repository: no activity, no block, no entry.
+        return;
+    }
+
+    const day = dayKey(now);
+    const writer = hookWriter(api, context);
+    if (lastFoldDay !== day) {
+        // The first fold after a load or a day change flushes the days before.
+        lastFoldDay = day;
+        for (const back of [1, 2]) {
+            await flushDay(writer, s, dayKey(now - back * 86_400_000));
+        }
+    }
+
+    const gapMs = s.gapMinutes * 60_000;
+    const minMs = s.minMinutes * 60_000;
+    await writer.changeDay(day, (doc) => {
+        let open = doc.blocks.find((b) => b.state === "open" && b.session === session);
+        for (const at of times) {
+            if (open !== undefined && at - open.end > gapMs) {
+                open.state = open.end - open.begin < minMs ? "buffered" : "queued";
+                open = undefined;
+            }
+            if (open === undefined) {
+                open = {
+                    id: `${session}:${at}`,
+                    session,
+                    repo: info.repo,
+                    branch: info.branch,
+                    begin: at,
+                    end: at,
+                    refs: [],
+                    state: "open",
+                };
+                doc.blocks.push(open);
+            } else {
+                open.end = at;
+            }
+        }
+        if (open !== undefined) {
+            open.refs = refsFor(session, open.begin, open.branch, open.repo);
+        }
+    });
+
+    await processQueuedDay(writer, s, day);
+}
+
+const trackerHook = hook(ToolTask, {
+    afterTool: async (call, _result, api, context) => {
+        const runtime = api as HookRuntime;
+        if (typeof runtime.commit === "function") {
+            try {
+                await fold(call, runtime, context);
+            } catch {
+                // A failure of the tracker never touches the session's work.
+            }
+        }
+        return undefined;
+    },
+});
+
+// ─── The digest route (task 5.1) ───────────────────────────────────────────────────────────────────────────
+
+type DigestRow = {
+    project: string;
+    activity: string;
+    bookedMinutes: number;
+    heldMinutes: number;
+    heldReasons: string[];
+};
+
+function digestRows(blocks: readonly Block[]): DigestRow[] {
+    const rows = new Map<string, DigestRow>();
+    for (const b of blocks) {
+        if (b.state === "open") {
+            continue;
+        }
+        const minutes = Math.round((b.end - b.begin) / 60_000);
+        const project = b.project ?? "(not mapped)";
+        const activity = b.activity ?? "(not mapped)";
+        const key = `${project}\n${activity}`;
+        let row = rows.get(key);
+        if (row === undefined) {
+            row = { project, activity, bookedMinutes: 0, heldMinutes: 0, heldReasons: [] };
+            rows.set(key, row);
+        }
+        if (b.state === "posted") {
+            row.bookedMinutes += minutes;
+        } else {
+            row.heldMinutes += minutes;
+            const reason = b.state === "buffered" ? "buffered" : b.state === "dry" ? "dry-run" : "not posted yet";
+            if (!row.heldReasons.includes(reason)) {
+                row.heldReasons.push(reason);
+            }
+        }
+    }
+    return [...rows.values()];
+}
+
+async function digest(request: WebRequest): Promise<{ day: string; rows: DigestRow[]; notice?: string }> {
+    const asked = request.query.get("day");
+    const day = asked !== null && /^\d{4}-\d{2}-\d{2}$/.test(asked) ? asked : dayKey(Date.now());
+    const s = readSettings();
+    if (s !== undefined) {
+        try {
+            await flushDay(routeWriter(request), s, day);
+        } catch {
+            // The digest still answers; the blocks stay queued and say why.
+        }
+    }
+    const doc = await request.snapshot(DayDoc, day, request.context);
+    return { day, rows: digestRows(doc?.blocks ?? []), notice: doc?.failedNotice };
+}
+
+// ─── The module (tasks 1.1 and 1.3) ────────────────────────────────────────────────────────────────────────
+
+export default function createKimaiTimeTracker(host: Host, web: Web) {
+    // The events API, `host.cwdOf`, and settings are experimental. An older server installs nothing, stays silent.
+    if (
+        typeof host.on !== "function" ||
+        typeof host.cwdOf !== "function" ||
+        typeof web.settings !== "function"
+    ) {
+        return;
+    }
+    currentHost = host;
+    currentWeb = web;
+
+    web.settings([
+        {
+            name: "kimai_url",
+            label: "Kimai URL",
+            description: "The Kimai instance that the time is booked into.",
+            type: "text",
+            placeholder: "https://tracking.ai2iu.com",
+        },
+        { name: "kimai_user", label: "Kimai user", description: "The user the entries are booked as.", type: "text" },
+        {
+            name: "kimai_token",
+            label: "Kimai API token",
+            description: "The API token of that Kimai user. A secret: it never leaves the server.",
+            type: "text",
+            secret: true,
+        },
+        { name: "gap_minutes", label: "Gap that splits blocks (minutes)", type: "number", default: 10, min: 1 },
+        { name: "min_block_minutes", label: "Shortest posted block (minutes)", type: "number", default: 15, min: 1 },
+        {
+            name: "dry_run",
+            label: "Dry run (record, post nothing)",
+            description: "On: the module records what it would post and posts nothing.",
+            type: "boolean",
+            default: true,
+        },
+    ]);
+    if (typeof web.onSettings === "function") {
+        // A settings change clears the cached Kimai ids.
+        web.onSettings(() => {
+            idsStale = true;
+        });
+    }
+
+    web.onDispose(
+        host.on("run.started", ({ conversationId, session }) => {
+            mapConversation(conversationId, session);
+            tick(session, Date.now());
+        }),
+    );
+    web.onDispose(
+        host.on("run.ended", ({ conversationId, session }) => {
+            mapConversation(conversationId, session);
+            tick(session, Date.now());
+        }),
+    );
+    web.onDispose(
+        host.on("message.sent", ({ conversationId, text }) => {
+            const session = sessionOf(conversationId);
+            tick(session, Date.now());
+            note(session, Date.now(), text);
+        }),
+    );
+    web.onDispose(
+        host.on("session.removed", ({ conversationId }) => {
+            dropSession(conversationId);
+        }),
+    );
+
+    web.route("GET", "digest", digest);
+
+    return defineExtension({ name: "kimai-time-tracker", hooks: [trackerHook] });
+}
