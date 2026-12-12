@@ -1,6 +1,7 @@
 /**
- * The fixture checks of tasks 2.1 and 2.2: the billable check, with throwaway repositories in /tmp, and the evidence
- * extraction. Run it: `node extensions/kimai-time-tracker/kimai-time-tracker.test.ts`
+ * The fixture checks of tasks 2.1, 2.2, and 1.4: the billable check, with throwaway repositories in /tmp, the evidence
+ * extraction, and the day key in a configured zone. Run it:
+ * `node extensions/kimai-time-tracker/kimai-time-tracker.test.ts`
  *
  * The module imports `@earendil-works/pi-durable`, which the drop-in folder holds. The test copies the module into a
  * temporary folder with that folder's `node_modules` beside it, as `scripts/check.sh` does, and imports the copy.
@@ -33,6 +34,7 @@ try {
     const tracker = (await import(pathToFileURL(join(work, "kimai-time-tracker.ts")).href)) as {
         repoAt(cwd: string): Promise<{ repo: string; branch: string } | undefined>;
         extractRefs(branch: string, texts: readonly string[], repo: string): string[];
+        dayKey(ms: number, tz?: string): string;
     };
 
     // ─── Task 2.1: the billable check ────────────────────────────────────────────────────────────────────────
@@ -70,7 +72,26 @@ try {
         "a text without a reference yields no reference",
     );
 
-    console.log("kimai-time-tracker: the billable check and the evidence extraction pass.");
+    // ─── Task 1.4: the day key in a configured zone ────────────────────────────────────────────────────────
+    // 02:44 on 12 December in CET is 20:44 on 11 December in Havana: the owner's evening work.
+    const earlyCet = Date.parse("2026-12-12T02:44:00+01:00");
+    assert.equal(
+        tracker.dayKey(earlyCet, "America/Havana"),
+        "2026-12-11",
+        "the day key follows the configured zone, not the server's zone",
+    );
+
+    // Local noon is the same day in every real zone, so the expected key needs no zone of its own.
+    const localNoon = new Date(2026, 11, 12, 12, 0, 0).getTime();
+    assert.equal(tracker.dayKey(localNoon), "2026-12-12", "without a zone the day key is the server's local day");
+    assert.equal(tracker.dayKey(localNoon, "local"), "2026-12-12", "the zone local is the server's local day");
+    assert.equal(
+        tracker.dayKey(localNoon, "Not/AZone"),
+        "2026-12-12",
+        "a zone name that Intl refuses keeps the server's local day",
+    );
+
+    console.log("kimai-time-tracker: the billable check, the evidence extraction, and the day key pass.");
 } finally {
     rmSync(work, { recursive: true, force: true });
 }

@@ -4,7 +4,7 @@ Books the time of Pi Pocket sessions into the owner's self-hosted Kimai, so that
 One module: no tool, no command, one owner route. It needs Pi Pocket 0.30.0; on an older server it installs nothing
 and does nothing.
 
-## The 6 settings (Menu → Extensions → Installed)
+## The 7 settings (Menu → Extensions → Installed)
 
 | Setting            | What it is                                                                       |
 | ------------------ | -------------------------------------------------------------------------------- |
@@ -14,8 +14,16 @@ and does nothing.
 | `gap_minutes`     | A pause longer than this splits one block into two. Default 10.                    |
 | `min_block_minutes` | A block shorter than this is held in the day's buffer until the day ends. Default 15. |
 | `dry_run`         | On by default: the module records what it would post and posts nothing.            |
+| `tz`             | The zone of the day key: an IANA name such as `America/Havana`, or `local` (default) for the server's own zone. |
 
 Until `kimai_url`, `kimai_user`, and `kimai_token` are all set, the module captures nothing and calls nothing.
+
+## The day key and its zone
+
+A day document holds the blocks of one day in the zone of the `tz` setting, and the evening work of a zone behind
+the server's zone lands in the day it belongs to there. The begin and end of a block, and every time sent to Kimai,
+are absolute times: they do not change with `tz`. A change of `tz` applies to new activity; the day documents that
+are already stored keep their keys.
 
 ## Which folders are tracked
 

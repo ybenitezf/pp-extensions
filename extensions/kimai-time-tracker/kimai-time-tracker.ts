@@ -102,9 +102,10 @@ type KimaiSettings = {
     gapMinutes: number;
     minMinutes: number;
     dry: boolean;
+    tz: string;
 };
 
-/** The 6 settings, with their defaults. `undefined` while url, user, or token is not set: capture nothing, call nothing. */
+/** The 7 settings, with their defaults. `undefined` while url, user, or token is not set: capture nothing, call nothing. */
 function readSettings(): KimaiSettings | undefined {
     const web = currentWeb;
     if (web === undefined || typeof web.setting !== "function") {
@@ -134,7 +135,13 @@ function readSettings(): KimaiSettings | undefined {
         gapMinutes: minutes("gap_minutes", 10),
         minMinutes: minutes("min_block_minutes", 15),
         dry: web.setting("dry_run") !== false,
+        tz: zone(web.setting("tz")),
     };
+}
+
+/** An IANA zone name, or `local` for the server's own zone: the default, and the answer to an empty value. */
+function zone(value: unknown): string {
+    return typeof value === "string" && value.trim() !== "" ? value.trim() : "local";
 }
 
 // ─── The billable check (task 2.1) ──────────────────────────────────────────────────────────────────────────
@@ -255,7 +262,25 @@ function dropSession(session: number): void {
 
 // ─── Days and times ────────────────────────────────────────────────────────────────────────────────────────
 
-function dayKey(ms: number): string {
+/**
+ * The key of a day document: the day of an activity time in the owner's zone, `tz` (an IANA name, or `local` for
+ * the server's own zone). Exported so a check can call it.
+ */
+export function dayKey(ms: number, tz = "local"): string {
+    if (tz !== "local") {
+        try {
+            const parts = new Intl.DateTimeFormat("en-US", {
+                timeZone: tz,
+                year: "numeric",
+                month: "2-digit",
+                day: "2-digit",
+            }).formatToParts(ms);
+            const part = (type: string): string => parts.find((p) => p.type === type)?.value ?? "";
+            return `${part("year")}-${part("month")}-${part("day")}`;
+        } catch {
+            // Intl refuses a zone name that is not IANA: the day key stays the server's day.
+        }
+    }
     const d = new Date(ms);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
@@ -656,7 +681,7 @@ async function flushDay(writer: Writer, s: KimaiSettings, day: string): Promise<
     if (doc === undefined) {
         return;
     }
-    const ended = day !== dayKey(Date.now());
+    const ended = day !== dayKey(Date.now(), s.tz);
     const pending = doc.blocks.some(
         (b) => b.state === "queued" || (ended && (b.state === "open" || b.state === "buffered")),
     );
@@ -720,13 +745,13 @@ async function fold(call: ToolHookCall, api: HookRuntime, context: Ctx): Promise
         return;
     }
 
-    const day = dayKey(now);
+    const day = dayKey(now, s.tz);
     const writer = hookWriter(api, context);
     if (lastFoldDay !== day) {
         // The first fold after a load or a day change flushes the days before.
         lastFoldDay = day;
         for (const back of [1, 2]) {
-            await flushDay(writer, s, dayKey(now - back * 86_400_000));
+            await flushDay(writer, s, dayKey(now - back * 86_400_000, s.tz));
         }
     }
 
@@ -816,9 +841,10 @@ function digestRows(blocks: readonly Block[]): DigestRow[] {
 }
 
 async function digest(request: WebRequest): Promise<{ day: string; rows: DigestRow[]; notice?: string }> {
-    const asked = request.query.get("day");
-    const day = asked !== null && /^\d{4}-\d{2}-\d{2}$/.test(asked) ? asked : dayKey(Date.now());
     const s = readSettings();
+    const asked = request.query.get("day");
+    const day =
+        asked !== null && /^\d{4}-\d{2}-\d{2}$/.test(asked) ? asked : dayKey(Date.now(), s?.tz ?? "local");
     if (s !== undefined) {
         try {
             await flushDay(routeWriter(request), s, day);
@@ -863,6 +889,14 @@ export default function createKimaiTimeTracker(host: Host, web: Web) {
         },
         { name: "gap_minutes", label: "Gap that splits blocks (minutes)", type: "number", default: 10, min: 1 },
         { name: "min_block_minutes", label: "Shortest posted block (minutes)", type: "number", default: 15, min: 1 },
+        {
+            name: "tz",
+            label: "Time zone of the day key",
+            description:
+                'An IANA zone name such as "America/Havana", or "local" for the server\'s own zone. A day document holds the activity of one day in this zone.',
+            type: "text",
+            default: "local",
+        },
         {
             name: "dry_run",
             label: "Dry run (record, post nothing)",

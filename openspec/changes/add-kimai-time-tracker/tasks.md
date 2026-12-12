@@ -11,17 +11,25 @@
       a secret setting, and that `dry_run` is on by default. Verify: `./scripts/check.sh` prints
       `check.sh: N module(s) checked, exit code 0`.
 
-- [x] 1.2 Replace the template's `README.md` with the module's own page: the 6 settings, the billable-folder rule,
+- [x] 1.2 Replace the template's `README.md` with the module's own page: the 7 settings, the billable-folder rule,
       the mapping order, dry-run, and the digest route. Verify: the page names `kimai_token`,
       `tracking.ai2iu.com`, and the any-available fallback rule, and repeats no step of the template.
 
-- [x] 1.3 Declare the 6 settings with `web.settings`: `kimai_url` (text, placeholder
+- [x] 1.3 Declare the 7 settings with `web.settings`: `kimai_url` (text, placeholder
       `https://tracking.ai2iu.com`), `kimai_user` (text), `kimai_token` (text, `secret: true`),
-      `gap_minutes` (number, default 10, min 1), `min_block_minutes` (number, default 15, min 1), and
-      `dry_run` (boolean, default `true`). Add the load guard: when
+      `gap_minutes` (number, default 10, min 1), `min_block_minutes` (number, default 15, min 1),
+      `dry_run` (boolean, default `true`), and `tz` (text, default `local`). Add the load guard: when
       `host.on`, `host.cwdOf`, or `web.settings` is not a function, install nothing and stay silent. Until url,
       user, and token are all set, capture nothing and call nothing. Verify: `./scripts/check.sh` prints exit code
       0, and on a server without the events API the module loads and does nothing.
+
+- [x] 1.4 Compute the day key in the zone of `tz`: read `tz` with `web.setting` at fold time, and re-read it on a
+      settings change like the other settings. An IANA zone name gives the day `YYYY-MM-DD` of the activity time in
+      that zone through `Intl.DateTimeFormat`; `local` (the default), an empty value, or a name that `Intl`
+      refuses keeps the server's own zone. The begin and end of a block, and the times sent to Kimai, stay absolute
+      times. Verify: `node extensions/kimai-time-tracker/kimai-time-tracker.test.ts` passes, where an activity at
+      `2026-12-12T02:44+01:00` gets the day key `2026-12-11` with `tz` = `America/Havana`, and the day key of a
+      local noon with `tz` = `local` is that day's key.
 
 ## 2. Billable detection and evidence
 
@@ -97,7 +105,7 @@ The tasks of sections 3 to 5 are implemented. Their live checks need the module 
 this section is the owner's: the agent never turns the module on, never uses the Kimai token, and never posts to Kimai.
 
 - [ ] 6.1 Build in dry-run: install the module with `.agents/skills/extension-dropin/SKILL.md` Playbook 1, and the
-      owner turns it on in Menu → Extensions, group **Yours**. Verify: the sheet shows the 6 settings with the token
+      owner turns it on in Menu → Extensions, group **Yours**. Verify: the sheet shows the 7 settings with the token
       hidden, and the digest route answers an empty day.
 
 - [ ] 6.2 Observe several real sessions against the digest, on more than one day: Ai2iu repositories and folders that

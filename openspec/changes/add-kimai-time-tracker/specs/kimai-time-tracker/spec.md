@@ -223,19 +223,27 @@ idempotency key, so that a restart, a replay, or a retry cannot post the same bl
 
 ### Requirement: The owner's settings
 
-The module SHALL declare 6 settings that only the owner changes: `kimai_url` (text), `kimai_user` (text),
+The module SHALL declare 7 settings that only the owner changes: `kimai_url` (text), `kimai_user` (text),
 `kimai_token` (text, secret), `gap_minutes` (number, default 10, at least 1), `min_block_minutes` (number, default
-15, at least 1), and `dry_run` (boolean, default `true`). A missing setting SHALL fall back to its default.
+15, at least 1), `dry_run` (boolean, default `true`), and `tz` (text, default `local`: an IANA zone name, or
+`local` for the server's own zone). A missing setting SHALL fall back to its default. The key of a day
+document SHALL be the day of the activity time in the zone of `tz`.
 
 #### Scenario: The form shows the settings
 
 - **WHEN** the owner opens the module in Menu → Extensions → Installed
-- **THEN** the sheet shows the 6 fields, and the token field shows only that it is set
+- **THEN** the sheet shows the 7 fields, and the token field shows only that it is set
 
 #### Scenario: Defaults without values
 
 - **WHEN** the owner has filled nothing and the module builds its first blocks
-- **THEN** `gap_minutes` = 10, `min_block_minutes` = 15, and `dry_run` is on
+- **THEN** `gap_minutes` = 10, `min_block_minutes` = 15, `dry_run` is on, and `tz` = `local`
+
+#### Scenario: The day key follows the configured zone
+
+- **WHEN** an activity happens at `2026-12-12T02:44+01:00` on a server in CET, and `tz` = `America/Havana`
+- **THEN** the module stores its block under the day key `2026-12-11`, and the block's begin and end are the same
+  instants as they were before
 
 ### Requirement: The module never blocks work and fails soft
 

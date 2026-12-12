@@ -80,8 +80,13 @@ same wall time).
 
 ### D3. State: 2 session-scoped documents
 
-- `x.kimai-time-tracker.day`, a family keyed by the local day `YYYY-MM-DD`: the day's blocks - open, closed,
-  buffered, queued, posted (with the Kimai entry id), and dry-run records - plus the digest rows per activity.
+- `x.kimai-time-tracker.day`, a family keyed by the day `YYYY-MM-DD` of the activity time in the owner's zone -
+  the `tz` setting, an IANA zone name, or `local` (the default) for the server's own zone, computed with
+  `Intl.DateTimeFormat`: the day's blocks - open, closed, buffered, queued, posted (with the Kimai entry id), and
+  dry-run records - plus the digest rows per activity. A `tz` behind the server's zone therefore keeps an evening's
+  work in the day it belongs to there. Block begin and end, and every time sent to Kimai, are absolute: they do not
+  change with `tz`. A change of `tz` applies to new activity: the day documents that are already stored keep their
+  keys.
 - `x.kimai-time-tracker.ids`, a singleton: the resolved project and activity ids, and the day each mapping last
   resolved.
 
@@ -151,7 +156,8 @@ the booked minutes and the held minutes, with the held rows saying why (buffered
 
 ### D10. Settings and the inert default state
 
-The 6 settings of the specs, declared with `web.settings`. Until `kimai_url`, `kimai_user`, and `kimai_token`
+The 7 settings of the specs, declared with `web.settings`. `tz` is read at fold time, as the other settings are,
+and a value that `Intl` refuses keeps the server's own zone. Until `kimai_url`, `kimai_user`, and `kimai_token`
 are all set, the module captures nothing and calls nothing: an empty token must not produce failed requests. A
 settings change clears the id cache. On a server without the events API (`typeof host.on !== "function"`), the
 module installs nothing and stays silent.
