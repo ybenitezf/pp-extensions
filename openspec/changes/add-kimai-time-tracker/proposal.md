@@ -37,8 +37,8 @@ do.
   behind `api.memo`, so a restart never posts an entry twice. Kimai calls are asynchronous and never block the event
   loop.
 - 7 owner settings in Menu → Extensions: `kimai_url`, `kimai_user`, `kimai_token` (secret), `gap_minutes`,
-  `min_block_minutes`, `dry_run`, and `tz` (text, default `local`: the zone of the day key, an IANA name such as
-  `America/Havana`, or the server's own zone).
+  `min_block_minutes`, `dry_run`, and `tz` (choice, default `America/Havana`: the zone of the day key, picked
+  from a list of zone names with plain labels, `local` for the server's own zone).
 - The module installs no tool and no command: 1 extension with events, a hook, and 1 owner route.
 
 ## Capabilities

@@ -14,7 +14,7 @@ and does nothing.
 | `gap_minutes`     | A pause longer than this splits one block into two. Default 10.                    |
 | `min_block_minutes` | A block shorter than this is held in the day's buffer until the day ends. Default 15. |
 | `dry_run`         | On by default: the module records what it would post and posts nothing.            |
-| `tz`             | The zone of the day key: an IANA name such as `America/Havana`, or `local` (default) for the server's own zone. |
+| `tz`             | The zone of the day key, chosen from a dropdown: Cuba (default), Same as server, UTC, Spain, US East, Mexico, or Germany. |
 
 Until `kimai_url`, `kimai_user`, and `kimai_token` are all set, the module captures nothing and calls nothing.
 

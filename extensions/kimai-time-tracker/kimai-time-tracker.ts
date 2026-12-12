@@ -892,10 +892,19 @@ export default function createKimaiTimeTracker(host: Host, web: Web) {
         {
             name: "tz",
             label: "Time zone of the day key",
-            description:
-                'An IANA zone name such as "America/Havana", or "local" for the server\'s own zone. A day document holds the activity of one day in this zone.',
-            type: "text",
-            default: "local",
+            description: "A day document holds the activity of one day in this zone.",
+            type: "choice",
+            default: "America/Havana",
+            // A list of names, so that the owner never types an IANA zone by hand.
+            choices: [
+                { value: "local", label: "Same as server" },
+                { value: "America/Havana", label: "Cuba (America/Havana)" },
+                { value: "UTC", label: "UTC" },
+                { value: "Europe/Madrid", label: "Spain (Europe/Madrid)" },
+                { value: "America/New_York", label: "US East (America/New_York)" },
+                { value: "America/Mexico_City", label: "Mexico (America/Mexico_City)" },
+                { value: "Europe/Berlin", label: "Germany (Europe/Berlin)" },
+            ],
         },
         {
             name: "dry_run",

@@ -225,9 +225,9 @@ idempotency key, so that a restart, a replay, or a retry cannot post the same bl
 
 The module SHALL declare 7 settings that only the owner changes: `kimai_url` (text), `kimai_user` (text),
 `kimai_token` (text, secret), `gap_minutes` (number, default 10, at least 1), `min_block_minutes` (number, default
-15, at least 1), `dry_run` (boolean, default `true`), and `tz` (text, default `local`: an IANA zone name, or
-`local` for the server's own zone). A missing setting SHALL fall back to its default. The key of a day
-document SHALL be the day of the activity time in the zone of `tz`.
+15, at least 1), `dry_run` (boolean, default `true`), and `tz` (choice, default `America/Havana`). A missing
+setting SHALL fall back to its default. The key of a day document SHALL be the day of the activity time in the
+zone of `tz`.
 
 #### Scenario: The form shows the settings
 
@@ -237,7 +237,16 @@ document SHALL be the day of the activity time in the zone of `tz`.
 #### Scenario: Defaults without values
 
 - **WHEN** the owner has filled nothing and the module builds its first blocks
-- **THEN** `gap_minutes` = 10, `min_block_minutes` = 15, `dry_run` is on, and `tz` = `local`
+- **THEN** `gap_minutes` = 10, `min_block_minutes` = 15, `dry_run` is on, and `tz` = `America/Havana`
+
+#### Scenario: The zone is a dropdown
+
+- **WHEN** the owner chooses the zone of the day key
+- **THEN** the field offers these 7 choices with a plain label each: "Same as server" (`local`), "Cuba
+  (America/Havana)", "UTC", "Spain (Europe/Madrid)", "US East (America/New_York)", "Mexico
+  (America/Mexico_City)", and "Germany (Europe/Berlin)"
+- **AND** the owner cannot type a zone name, so the module never receives a zone that it cannot resolve
+- **AND** a value stored by an earlier version of the module stays valid when it is one of the choices
 
 #### Scenario: The day key follows the configured zone
 

@@ -156,10 +156,13 @@ the booked minutes and the held minutes, with the held rows saying why (buffered
 
 ### D10. Settings and the inert default state
 
-The 7 settings of the specs, declared with `web.settings`. `tz` is read at fold time, as the other settings are,
-and a value that `Intl` refuses keeps the server's own zone. Until `kimai_url`, `kimai_user`, and `kimai_token`
-are all set, the module captures nothing and calls nothing: an empty token must not produce failed requests. A
-settings change clears the id cache. On a server without the events API (`typeof host.on !== "function"`), the
+The 7 settings of the specs, declared with `web.settings`. `tz` is a `choice` field, and not free text: a
+dropdown of 7 zone names with plain labels such as "Cuba (America/Havana)", default `America/Havana`. The app
+validates the value, so the owner never types an IANA name that he cannot remember, and the module never gets a
+zone that `Intl` refuses. A stored value that is 1 of the choices stays valid: no migration. `tz` is read at fold
+time, as the other settings are. Until `kimai_url`, `kimai_user`, and `kimai_token` are all set, the module
+captures nothing and calls nothing: an empty token must not produce failed requests. A settings change clears the
+id cache. On a server without the events API (`typeof host.on !== "function"`), the
 module installs nothing and stays silent.
 
 ## Risks / Trade-offs

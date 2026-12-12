@@ -18,7 +18,7 @@
 - [x] 1.3 Declare the 7 settings with `web.settings`: `kimai_url` (text, placeholder
       `https://tracking.ai2iu.com`), `kimai_user` (text), `kimai_token` (text, `secret: true`),
       `gap_minutes` (number, default 10, min 1), `min_block_minutes` (number, default 15, min 1),
-      `dry_run` (boolean, default `true`), and `tz` (text, default `local`). Add the load guard: when
+      `dry_run` (boolean, default `true`), and `tz` (choice, default `America/Havana`). Add the load guard: when
       `host.on`, `host.cwdOf`, or `web.settings` is not a function, install nothing and stay silent. Until url,
       user, and token are all set, capture nothing and call nothing. Verify: `./scripts/check.sh` prints exit code
       0, and on a server without the events API the module loads and does nothing.
@@ -30,6 +30,14 @@
       times. Verify: `node extensions/kimai-time-tracker/kimai-time-tracker.test.ts` passes, where an activity at
       `2026-12-12T02:44+01:00` gets the day key `2026-12-11` with `tz` = `America/Havana`, and the day key of a
       local noon with `tz` = `local` is that day's key.
+
+- [x] 1.5 Make `tz` a dropdown for the owner: change the field to `choice`, default `America/Havana`, with the 7
+      options `local` "Same as server", "Cuba (America/Havana)", "UTC", "Spain (Europe/Madrid)", "US East
+      (America/New_York)", "Mexico (America/Mexico_City)", and "Germany (Europe/Berlin)". Update the module's
+      `README.md` row, and the proposal, spec, and design to match. Leave `dayKey` and the fold logic as they are.
+      Verify: `./scripts/check.sh` prints exit code 0, `node extensions/kimai-time-tracker/kimai-time-tracker.test.ts`
+      passes with no change, `openspec validate add-kimai-time-tracker --strict` exits 0, and the owner's stored
+      value `America/Havana` stays valid.
 
 ## 2. Billable detection and evidence
 
