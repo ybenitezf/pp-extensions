@@ -267,6 +267,12 @@ function kimaiTime(ms: number): string {
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+/** The same time of day: Kimai gives a local time back, with or without a zone offset, and both name one instant. */
+function sameBegin(value: unknown, begin: number): boolean {
+    const text = String(value ?? "");
+    return text.replace(" ", "T").slice(0, 19) === kimaiTime(begin) || new Date(text).getTime() === begin;
+}
+
 // ─── The Kimai REST client ──────────────────────────────────────────────────────────────────────────────────
 
 const KIMAI_TIMEOUT_MS = 15_000;
@@ -456,7 +462,9 @@ function hookWriter(api: HookRuntime, context: Ctx): Writer {
             return out as T;
         },
         memoIntent: async (intent) => {
-            await api.memo("kimai-intent", intent, context);
+            // A name per block: a memo keeps the first candidate it gets, so one name for every block would keep
+            // only the first block's intent.
+            await api.memo(`kimai-intent.${intent.block}`, intent, context);
         },
     };
 }
@@ -525,7 +533,7 @@ async function findEntry(
             Number(row.project) === mapping.projectId &&
             Number(row.activity) === mapping.activityId &&
             String(row.description ?? "") === description &&
-            new Date(String(row.begin)).getTime() === block.begin
+            sameBegin(row.begin, block.begin)
         ) {
             return Number(row.id);
         }
@@ -831,7 +839,8 @@ export default function createKimaiTimeTracker(host: Host, web: Web) {
         typeof host.cwdOf !== "function" ||
         typeof web.settings !== "function"
     ) {
-        return;
+        // The module returns its extension even here: a module that returns nothing and adds nothing fails to load.
+        return defineExtension({ name: "kimai-time-tracker" });
     }
     currentHost = host;
     currentWeb = web;
