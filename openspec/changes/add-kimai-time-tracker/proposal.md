@@ -39,7 +39,8 @@ do.
 - All state lives in Pi Durable documents named `x.kimai-time-tracker.*` or in call memos. Posting is idempotent
   behind `api.memo`, so a restart never posts an entry twice. Kimai calls are asynchronous and never block the event
   loop.
-- 7 owner settings in Menu → Extensions: `kimai_url`, `kimai_user`, `kimai_token` (secret), `gap_minutes`,
+- 7 owner settings in Menu → Extensions: `kimai_url`, `kimai_user` (the numeric Kimai user ID),
+  `kimai_token` (secret), `gap_minutes`,
   `min_block_minutes`, `dry_run`, and `tz` (choice, default `America/Havana`: the zone of the day key, picked
   from a list of zone names with plain labels, `local` for the server's own zone).
 - The module installs no tool and no command: 1 extension with events, a hook, 1 owner route, and 1 browser

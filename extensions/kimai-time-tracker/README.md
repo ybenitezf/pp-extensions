@@ -9,7 +9,7 @@ on an older server it installs nothing and does nothing.
 | Setting            | What it is                                                                       |
 | ------------------ | -------------------------------------------------------------------------------- |
 | `kimai_url`       | The Kimai instance, for example `https://tracking.ai2iu.com`.                             |
-| `kimai_user`      | The Kimai user that the entries are booked as.                                    |
+| `kimai_user`      | The numeric ID of the Kimai user the entries are booked as. In Kimai, open your profile page: the ID is the number in the address. |
 | `kimai_token`     | That user's Kimai API token. A secret setting: the sheet shows only that it is set. |
 | `gap_minutes`     | A pause longer than this splits one block into two. Default 10.                    |
 | `min_block_minutes` | A block shorter than this is held in the day's buffer until the day ends. Default 15. |
