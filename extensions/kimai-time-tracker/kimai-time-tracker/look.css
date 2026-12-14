@@ -1,0 +1,113 @@
+/*
+ * Kimai digest: the panel beside the conversation, drawn at a phone's width first (1 column, no fixed width).
+ * Only the Pi Pocket tokens --text, --muted, --line, --ok, --warn, and --err, plus this module's own `kimai-` classes.
+ */
+
+/* The panel: the app's panel body already pads and scrolls, so this adds only the spacing between the rows. */
+.kimai-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+    color: var(--text);
+}
+
+/* The day controls and the refresh button; they wrap on a narrow phone. */
+.kimai-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+}
+
+.kimai-days {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.kimai-day {
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.kimai-button {
+    font-size: 12px;
+}
+
+.kimai-muted {
+    color: var(--muted);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+/* The failure notice of the day, in the warning tone. */
+.kimai-notice {
+    margin: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--warn);
+    border-radius: 8px;
+    color: var(--warn);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+/* A request that failed, in the error tone. */
+.kimai-error {
+    margin: 0;
+    color: var(--err);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+/* The rows: 1 activity each, as wide as the panel and never wider. */
+.kimai-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    min-width: 0;
+}
+
+.kimai-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--card);
+}
+
+.kimai-activity {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.kimai-activity-name {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.kimai-numbers {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+
+/* Why the time is held: buffered, dry-run, or not posted yet. */
+.kimai-reason {
+    color: var(--warn);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}

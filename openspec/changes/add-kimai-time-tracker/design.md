@@ -165,6 +165,20 @@ captures nothing and calls nothing: an empty token must not produce failed reque
 id cache. On a server without the events API (`typeof host.on !== "function"`), the
 module installs nothing and stays silent.
 
+### D11. Browser part: a panel in the owner's tab
+
+The digest route needs the `X-Pocket` header and the signed-in owner's cookie, so no bookmark or external URL can
+call it, and no external URL can force the day's flush. A browser part calls the route through `pocket.api` from
+the owner's tab, which sends both. It adds a rail button (title "Kimai") that opens a panel beside the conversation
+through `pocket.panel` (experimental since 0.19.0, so the part returns early when `pocket.panel` is not a
+function), and it checks `pocket.me()?.role === "owner"` because the route is owner access. The browser call is
+`pocket.api("digest")` (module-relative, as `pocket.api` always is), and that one call is the flush. On the server,
+`web.client("kimai-time-tracker")` registers the folder `extensions/kimai-time-tracker/kimai-time-tracker/` with
+the default owner access.
+
+Rejected: changing the route to accept a query-string token or to drop `X-Pocket` (it would let another site call
+the flush), and a status item instead of a panel (the digest has rows that need the room).
+
 ## Risks / Trade-offs
 
 - **The hook's `commit` is not in the public `HookApi` type.** It is a runtime fact of Pi Durable's tool task,
@@ -181,6 +195,8 @@ module installs nothing and stays silent.
   project, activity, and description, and the description carries the module's evidence text.
 - **Day documents accumulate forever.** -> A few KB a day; a retention rule can come later without a spec change.
 - **The events API is experimental.** -> Every member guarded; an older server silently disables the whole module.
+- **Panels are experimental since 0.19.0.** -> The browser part checks `typeof pocket.panel === "function"` and does
+  nothing on an older app.
 
 ## Migration Plan
 

@@ -190,6 +190,30 @@ booked and the time that is held (buffered, or dry-run records). An owner route 
 - **WHEN** no billable activity happened on a day
 - **THEN** its digest holds no activity, and the route answers it without an error
 
+### Requirement: The owner digest panel
+
+The module SHALL ship a browser part with a Kimai rail button for the owner only. The panel SHALL open beside the conversation, call the digest route, show the day, the rows with booked and held minutes, and the failure notice, and SHALL have a refresh control. On an app without `pocket.panel` the part SHALL do nothing.
+
+#### Scenario: The owner opens the digest panel
+
+- **WHEN** the owner taps the Kimai rail button
+- **THEN** the panel calls the digest route, the day flushes, and the panel shows the day and its rows
+
+#### Scenario: The digest route fails
+
+- **WHEN** the digest route rejects
+- **THEN** the panel shows the error message and keeps the refresh control
+
+#### Scenario: A person who is not the owner
+
+- **WHEN** a guest or a viewer loads the module
+- **THEN** no Kimai button shows
+
+#### Scenario: An older app without panels
+
+- **WHEN** the browser part loads on an app without `pocket.panel`
+- **THEN** the part adds no button and throws no error
+
 ### Requirement: Subagent and linked session runs are billable
 
 Activity of a subagent run or a linked session SHALL count as billable when the session it belongs to works in a

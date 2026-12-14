@@ -32,6 +32,9 @@ do.
 - A `dry_run` setting (default `true`) makes the module record what it would post, with the same blocks and the same
   mapping, in a durable log, and post nothing. The owner turns it off after reviewing that log.
 - A daily digest shows the time booked or held that day per activity, through an owner route over the durable log.
+- A browser part gives the owner a Kimai rail button and a panel beside the conversation. The panel calls the digest
+  route, so opening it flushes the day, and it shows the day, its rows, and the failure notice, with a refresh
+  control. Only the owner sees the button, and an older app without panels does nothing.
 - Runs in subagent and linked sessions count as billable and inherit the parent session's project mapping.
 - All state lives in Pi Durable documents named `x.kimai-time-tracker.*` or in call memos. Posting is idempotent
   behind `api.memo`, so a restart never posts an entry twice. Kimai calls are asynchronous and never block the event
@@ -39,7 +42,8 @@ do.
 - 7 owner settings in Menu → Extensions: `kimai_url`, `kimai_user`, `kimai_token` (secret), `gap_minutes`,
   `min_block_minutes`, `dry_run`, and `tz` (choice, default `America/Havana`: the zone of the day key, picked
   from a list of zone names with plain labels, `local` for the server's own zone).
-- The module installs no tool and no command: 1 extension with events, a hook, and 1 owner route.
+- The module installs no tool and no command: 1 extension with events, a hook, 1 owner route, and 1 browser
+  part for the owner.
 
 ## Capabilities
 
@@ -55,8 +59,12 @@ None. No existing capability covers time tracking.
 
 ## Impact
 
-- New files: `extensions/kimai-time-tracker/kimai-time-tracker.ts` and its folder, with the module's own `README.md`.
-- `scripts/check.sh` type-checks the new module. No script changes.
+- New files: `extensions/kimai-time-tracker/kimai-time-tracker.ts`, its browser part folder
+  `extensions/kimai-time-tracker/kimai-time-tracker/` (`index.js` and `look.css`), and the module's own `README.md`.
+- `scripts/check.sh` type-checks the new module. No script changes. The browser part is plain JavaScript and the
+  script type-checks no browser part.
+- The browser part guards with `typeof pocket.panel === "function"`: panels are experimental since Pi Pocket 0.19.0,
+  and an older app adds no button.
 - The module needs Pi Pocket 0.30.0. It uses the events API and `host.cwdOf` (experimental, since 0.22.0 and
   0.28.0), the `outcome` field of `run.ended` (0.28.0), `session.removed` (0.30.0), and settings with a secret. Every
   one of them is guarded with a `typeof` check, and an older server makes the module do nothing.

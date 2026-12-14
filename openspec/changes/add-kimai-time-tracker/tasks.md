@@ -107,6 +107,17 @@
       silence while url, user, or token is missing. Verify: stop capture by clearing the token and confirm the log
       shows no Kimai requests and the digest shows the held blocks; restore the token and confirm capture resumes.
 
+- [x] 5.3 Add the browser part: the folder `extensions/kimai-time-tracker/kimai-time-tracker/` with `index.js`
+      and `look.css`, and `web.client("kimai-time-tracker")` in the module. The part guards with
+      `typeof pocket.panel === "function"` and returns on an older app, and it does nothing for a person whose role
+      is not `owner`. It adds a rail button (title "Kimai") that opens a panel, and the panel calls
+      `pocket.api("digest")` (the flush), shows the day, the rows with booked and held minutes, and the failure
+      notice, with a refresh control and previous/next day buttons. Update the module header comment, `README.md`,
+      the proposal, the spec, and the design. Verify: `./scripts/check.sh` prints exit code 0,
+      `node extensions/kimai-time-tracker/kimai-time-tracker.test.ts` passes unchanged, and
+      `openspec validate add-kimai-time-tracker --strict` exits 0. On a running app, the owner taps Kimai, the day
+      is flushed, and the rows show; a guest sees no button.
+
 ## 6. Rollout on the real machine
 
 The tasks of sections 3 to 5 are implemented. Their live checks need the module on, which is task 6.1. Every step of

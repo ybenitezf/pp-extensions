@@ -1,8 +1,8 @@
 # kimai-time-tracker
 
 Books the time of Pi Pocket sessions into the owner's self-hosted Kimai, so that the owner posts no time by hand.
-One module: no tool, no command, one owner route. It needs Pi Pocket 0.30.0; on an older server it installs nothing
-and does nothing.
+One module: no tool, no command, one owner route, and one browser part for the owner. It needs Pi Pocket 0.30.0;
+on an older server it installs nothing and does nothing.
 
 ## The 7 settings (Menu → Extensions → Installed)
 
@@ -58,3 +58,12 @@ The digest route answers the owner, at `GET /api/x/kimai-time-tracker/digest?day
 given). It flushes that day first — a past day's open block is closed and its buffer is booked — then answers one
 row per activity: the booked minutes, the held minutes, and why the held time is held (buffered, dry-run, or not
 posted yet). A day whose first posting failed says so, once.
+
+## The panel: the Kimai rail button
+
+The owner gets a rail button titled "Kimai". It opens a panel beside the conversation with the day's digest: the
+day, one row per activity with the booked minutes and the held minutes (and why the time is held), and the day's
+failure notice if present. A refresh button reads the day again, and Prev and Next step one day. Opening the panel
+calls the digest route through `pocket.api`, so it flushes the day first. Only the owner sees the button, because
+the digest route is owner access. Panels are experimental since Pi Pocket 0.19.0: on an older app the browser part
+does nothing.

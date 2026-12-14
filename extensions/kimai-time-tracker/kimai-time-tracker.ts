@@ -4,7 +4,8 @@
  * What it does: it listens to runs and messages, measures the activity of each session, and books one Kimai
  * timesheet entry per activity block, with the repository, the branch, and the FIZZY card and Gitea issue
  * references of the block as the description. One owner route answers the day's digest, at
- * /api/x/kimai-time-tracker/digest. It installs no tool and no command.
+ * /api/x/kimai-time-tracker/digest, and a browser part gives the owner a rail button and a digest panel. It
+ * installs no tool and no command.
  *
  * What it tracks: only sessions whose working folder is a git repository with a remote under the `ai2iu`
  * organization on `git.ai2iu.com`. Every other folder produces no record. To find them, the module runs `git`
@@ -946,6 +947,8 @@ export default function createKimaiTimeTracker(host: Host, web: Web) {
         }),
     );
 
+    // The browser part has the default owner access, as the digest route does.
+    web.client("kimai-time-tracker");
     web.route("GET", "digest", digest);
 
     return defineExtension({ name: "kimai-time-tracker", hooks: [trackerHook] });
