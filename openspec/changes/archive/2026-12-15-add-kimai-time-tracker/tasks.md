@@ -124,16 +124,16 @@
 The tasks of sections 3 to 5 are implemented. Their live checks need the module on, which is task 6.1. Every step of
 this section is the owner's: the agent never turns the module on, never uses the Kimai token, and never posts to Kimai.
 
-- [ ] 6.1 Build in dry-run: install the module with `.agents/skills/extension-dropin/SKILL.md` Playbook 1, and the
+- [x] 6.1 Build in dry-run: install the module with `.agents/skills/extension-dropin/SKILL.md` Playbook 1, and the
       owner turns it on in Menu → Extensions, group **Yours**. Verify: the sheet shows the settings with the token
       hidden, and the digest route answers an empty day.
 
-- [ ] 6.2 Observe several real sessions against the digest, on more than one day: Ai2iu repositories and folders that
+- [x] 6.2 Observe several real sessions against the digest, on more than one day: Ai2iu repositories and folders that
       are not Ai2iu, with and without card references, and at least one subagent run. Verify: only Ai2iu folders
       produce blocks; the evidence names the right repository, branch, and references; short blocks are held; nothing
       was posted to Kimai.
 
-- [ ] 6.3 Go live: the owner reviews the dry-run output, adjusts what the mapping got wrong, and turns `dry_run`
+- [x] 6.3 Go live: the owner reviews the dry-run output, adjusts what the mapping got wrong, and turns `dry_run`
       off. Verify: the next closed blocks appear in Kimai with the right project and activity, the digest shows them
       as booked, and a server restart between two posts produces no duplicate entry.
 
