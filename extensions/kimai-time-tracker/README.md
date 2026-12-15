@@ -4,19 +4,18 @@ Books the time of Pi Pocket sessions into the owner's self-hosted Kimai, so that
 One module: no tool, no command, one owner route, and one browser part for the owner. It needs Pi Pocket 0.30.0;
 on an older server it installs nothing and does nothing.
 
-## The 7 settings (Menu → Extensions → Installed)
+## The 6 settings (Menu → Extensions → Installed)
 
 | Setting            | What it is                                                                       |
 | ------------------ | -------------------------------------------------------------------------------- |
 | `kimai_url`       | The Kimai instance, for example `https://tracking.ai2iu.com`.                             |
-| `kimai_user`      | The numeric ID of the Kimai user the entries are booked as. In Kimai, open your profile page: the ID is the number in the address. |
 | `kimai_token`     | That user's Kimai API token. A secret setting: the sheet shows only that it is set. |
 | `gap_minutes`     | A pause longer than this splits one block into two. Default 10.                    |
 | `min_block_minutes` | A block shorter than this is held in the day's buffer until the day ends. Default 15. |
 | `dry_run`         | On by default: the module records what it would post and posts nothing.            |
 | `tz`             | The zone of the day key, chosen from a dropdown: Cuba (default), Same as server, UTC, Spain, US East, Mexico, or Germany. |
 
-Until `kimai_url`, `kimai_user`, and `kimai_token` are all set, the module captures nothing and calls nothing.
+Until `kimai_url` and `kimai_token` are both set, the module captures nothing and calls nothing. Kimai 2.61 takes the token as an `Authorization: Bearer` header; the old `X-AUTH-USER`/`X-AUTH-TOKEN` pair answers 403.
 
 ## The day key and its zone
 

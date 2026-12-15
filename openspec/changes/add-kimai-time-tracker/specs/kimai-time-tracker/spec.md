@@ -138,8 +138,8 @@ The module SHALL hold the repository-to-project table as a setting or as a docum
 
 ### Requirement: Entries go to Kimai through its REST API
 
-The module SHALL create timesheet entries by a POST to Kimai's `/api/timesheets`, with the `X-AUTH-USER` and
-`X-AUTH-TOKEN` headers taken from the settings. It SHALL resolve Kimai project and activity ids from
+The module SHALL create timesheet entries by a POST to Kimai's `/api/timesheets`, with an `Authorization: Bearer
+<token>` header taken from the `kimai_token` setting. It SHALL resolve Kimai project and activity ids from
 `/api/projects` and `/api/activities`, cache them in durable state, and reuse the cache. A settings change that
 affects the cache SHALL clear it.
 
@@ -247,10 +247,9 @@ idempotency key, so that a restart, a replay, or a retry cannot post the same bl
 
 ### Requirement: The owner's settings
 
-The module SHALL declare 7 settings that only the owner changes: `kimai_url` (text), `kimai_user` (text,
-the numeric Kimai user ID),
-`kimai_token` (text, secret), `gap_minutes` (number, default 10, at least 1), `min_block_minutes` (number, default
-15, at least 1), `dry_run` (boolean, default `true`), and `tz` (choice, default `America/Havana`). A missing
+The module SHALL declare 6 settings that only the owner changes: `kimai_url` (text), `kimai_token` (text,
+secret, sent as the Bearer token), `gap_minutes` (number, default 10, at least 1), `min_block_minutes` (number,
+default 15, at least 1), `dry_run` (boolean, default `true`), and `tz` (choice, default `America/Havana`). A missing
 setting SHALL fall back to its default. The key of a day document SHALL be the day of the activity time in the
 zone of `tz`.
 

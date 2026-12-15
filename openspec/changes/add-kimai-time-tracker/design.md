@@ -27,7 +27,8 @@ every hook). The house precedent is `orchestrator-mode.ts`, which reads `runtime
 through a guard. Memos are durable and replay-safe: `api.memo(name, value, context)` finds the value again after a
 restart.
 
-**Kimai (2.61, https://tracking.ai2iu.com).** REST API with `X-AUTH-USER` and `X-AUTH-TOKEN` headers, the token an
+**Kimai (2.61, https://tracking.ai2iu.com).** REST API with an `Authorization: Bearer <token>` header (2.61 answers
+403 to the old `X-AUTH-USER`/`X-AUTH-TOKEN` pair), the token an
 API password the owner mints in their Kimai profile. `POST /api/timesheets` creates 1 entry from `begin`, `end`,
 `project`, `activity`, `description`. `GET /api/projects` and `GET /api/activities` resolve the ids; both
 paginate, so a resolver pages through with a large page size and caches. Kimai has no client-side idempotency key, so
@@ -160,7 +161,7 @@ The 7 settings of the specs, declared with `web.settings`. `tz` is a `choice` fi
 dropdown of 7 zone names with plain labels such as "Cuba (America/Havana)", default `America/Havana`. The app
 validates the value, so the owner never types an IANA name that he cannot remember, and the module never gets a
 zone that `Intl` refuses. A stored value that is 1 of the choices stays valid: no migration. `tz` is read at fold
-time, as the other settings are. Until `kimai_url`, `kimai_user`, and `kimai_token` are all set, the module
+time, as the other settings are. Until `kimai_url` and `kimai_token` are both set, the module
 captures nothing and calls nothing: an empty token must not produce failed requests. A settings change clears the
 id cache. On a server without the events API (`typeof host.on !== "function"`), the
 module installs nothing and stays silent.

@@ -11,12 +11,12 @@
       a secret setting, and that `dry_run` is on by default. Verify: `./scripts/check.sh` prints
       `check.sh: N module(s) checked, exit code 0`.
 
-- [x] 1.2 Replace the template's `README.md` with the module's own page: the 7 settings, the billable-folder rule,
+- [x] 1.2 Replace the template's `README.md` with the module's own page: the settings, the billable-folder rule,
       the mapping order, dry-run, and the digest route. Verify: the page names `kimai_token`,
       `tracking.ai2iu.com`, and the any-available fallback rule, and repeats no step of the template.
 
-- [x] 1.3 Declare the 7 settings with `web.settings`: `kimai_url` (text, placeholder
-      `https://tracking.ai2iu.com`), `kimai_user` (text), `kimai_token` (text, `secret: true`),
+- [x] 1.3 Declare the settings with `web.settings`: `kimai_url` (text, placeholder
+      `https://tracking.ai2iu.com`), `kimai_token` (text, `secret: true`),
       `gap_minutes` (number, default 10, min 1), `min_block_minutes` (number, default 15, min 1),
       `dry_run` (boolean, default `true`), and `tz` (choice, default `America/Havana`). Add the load guard: when
       `host.on`, `host.cwdOf`, or `web.settings` is not a function, install nothing and stay silent. Until url,
@@ -85,7 +85,8 @@
       the fallback picks an available activity of the project, and a rule that resolves nothing falls through to
       the next.
 
-- [x] 4.2 Add the writer: POST to `/api/timesheets` with `X-AUTH-USER` and `X-AUTH-TOKEN`, a request timeout,
+- [x] 4.2 Add the writer: POST to `/api/timesheets` with `Authorization: Bearer <token>` (Kimai 2.61 answers 403 to
+      the old X-AUTH pair), a request timeout,
       the intent memo before the POST, the posted marker (with Kimai's entry id) committed with the block's state, and
       the reconciliation read-back for an ambiguous retry. A refused POST stays queued and is retried on the next
       durable write or digest read, with 1 notice for the day's first failure. Verify: post 1 test block with dry-run
@@ -124,7 +125,7 @@ The tasks of sections 3 to 5 are implemented. Their live checks need the module 
 this section is the owner's: the agent never turns the module on, never uses the Kimai token, and never posts to Kimai.
 
 - [ ] 6.1 Build in dry-run: install the module with `.agents/skills/extension-dropin/SKILL.md` Playbook 1, and the
-      owner turns it on in Menu → Extensions, group **Yours**. Verify: the sheet shows the 7 settings with the token
+      owner turns it on in Menu → Extensions, group **Yours**. Verify: the sheet shows the settings with the token
       hidden, and the digest route answers an empty day.
 
 - [ ] 6.2 Observe several real sessions against the digest, on more than one day: Ai2iu repositories and folders that

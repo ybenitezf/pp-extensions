@@ -27,7 +27,8 @@ do.
   such as `api-gateway` → project `Ai2iu-OCR-MVP`); when nothing matches, the entry goes to any available
   activity in Kimai of the project the table names (the default project `Ai2iu-OCR-MVP` for an unknown repository),
   because no card activity is guaranteed to stay open, and its description says that no card matched.
-- Entries are posted to Kimai's `/api/timesheets` with `X-AUTH-USER` and `X-AUTH-TOKEN` headers. Project and activity
+- Entries are posted to Kimai's `/api/timesheets` with an `Authorization: Bearer <token>` header (Kimai 2.61 answers
+  403 to the old `X-AUTH` pair). Project and activity
   ids are resolved from `/api/projects` and `/api/activities` once and cached in durable state.
 - A `dry_run` setting (default `true`) makes the module record what it would post, with the same blocks and the same
   mapping, in a durable log, and post nothing. The owner turns it off after reviewing that log.
@@ -39,8 +40,7 @@ do.
 - All state lives in Pi Durable documents named `x.kimai-time-tracker.*` or in call memos. Posting is idempotent
   behind `api.memo`, so a restart never posts an entry twice. Kimai calls are asynchronous and never block the event
   loop.
-- 7 owner settings in Menu → Extensions: `kimai_url`, `kimai_user` (the numeric Kimai user ID),
-  `kimai_token` (secret), `gap_minutes`,
+- 6 owner settings in Menu → Extensions: `kimai_url`, `kimai_token` (secret, the Bearer token), `gap_minutes`,
   `min_block_minutes`, `dry_run`, and `tz` (choice, default `America/Havana`: the zone of the day key, picked
   from a list of zone names with plain labels, `local` for the server's own zone).
 - The module installs no tool and no command: 1 extension with events, a hook, 1 owner route, and 1 browser

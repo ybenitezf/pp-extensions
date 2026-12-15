@@ -98,7 +98,6 @@ let currentWeb: Web | undefined;
 
 type KimaiSettings = {
     url: string;
-    user: string;
     token: string;
     gapMinutes: number;
     minMinutes: number;
@@ -106,21 +105,18 @@ type KimaiSettings = {
     tz: string;
 };
 
-/** The 7 settings, with their defaults. `undefined` while url, user, or token is not set: capture nothing, call nothing. */
+/** The 6 settings, with their defaults. `undefined` while url or token is not set: capture nothing, call nothing. */
 function readSettings(): KimaiSettings | undefined {
     const web = currentWeb;
     if (web === undefined || typeof web.setting !== "function") {
         return undefined;
     }
     const url = web.setting("kimai_url");
-    const user = web.setting("kimai_user");
     const token = web.setting("kimai_token");
     if (
         typeof url !== "string" ||
-        typeof user !== "string" ||
         typeof token !== "string" ||
         url.trim() === "" ||
-        user.trim() === "" ||
         token === ""
     ) {
         return undefined;
@@ -131,7 +127,6 @@ function readSettings(): KimaiSettings | undefined {
     };
     return {
         url: url.trim().replace(/\/+$/, ""),
-        user: user.trim(),
         token,
         gapMinutes: minutes("gap_minutes", 10),
         minMinutes: minutes("min_block_minutes", 15),
@@ -307,7 +302,8 @@ async function kimai<T>(s: KimaiSettings, path: string, init?: { method?: string
     const response = await fetch(`${s.url}${path}`, {
         method: init?.method ?? "GET",
         body: init?.body,
-        headers: { "Content-Type": "application/json", "X-AUTH-USER": s.user, "X-AUTH-TOKEN": s.token },
+        // shortcut: Kimai 2.61 answers 403 to the old X-AUTH headers; only Bearer works. Keep Bearer when Kimai drops it.
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${s.token}` },
         signal: AbortSignal.timeout(KIMAI_TIMEOUT_MS),
     });
     if (!response.ok) {
@@ -880,11 +876,10 @@ export default function createKimaiTimeTracker(host: Host, web: Web) {
             type: "text",
             placeholder: "https://tracking.ai2iu.com",
         },
-        { name: "kimai_user", label: "Kimai user", description: "The user the entries are booked as.", type: "text" },
         {
             name: "kimai_token",
             label: "Kimai API token",
-            description: "The API token of that Kimai user. A secret: it never leaves the server.",
+            description: "A Kimai access token (profile \u2192 API Access), sent as the Bearer token. A secret: it never leaves the server.",
             type: "text",
             secret: true,
         },
