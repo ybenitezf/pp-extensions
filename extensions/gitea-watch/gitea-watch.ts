@@ -3,19 +3,35 @@
  *
  * What it does: the tool `gitea_watch_pr` starts a watch of one pull request of the Gitea instance that the owner
  * configured (`gitea_url`). Every `poll_minutes` the module reads the pull request, the CI statuses of its head
- * commit, and its comments, and sends what changed to the session that started the watch. The command `/gitea-watch`
- * lists the watches and stops one.
+ * commit, its comments, and its reviews (`/api/v1/repos/{owner}/{repo}/pulls/{index}/reviews`), and sends what
+ * changed to the session that started the watch. A watch starts quiet: comments, the newest status of each CI
+ * context, and the comments and reviews the look reads that already exist when it starts are marked told and not
+ * sent. The command `/gitea-watch` lists the watches and stops one.
  *
- * What it sends: one message per new CI status and per new comment, with the address of the pull request, the
- * author, and the text. Only the owner of the repository, its collaborators, and the account of the token count.
+ * What it sends: one minimal message per new CI status, comment, or review verdict, with the address of the pull
+ * request, what changed, and links instead of body text. A review message gives the reviewer, the state with any
+ * `dismissed` or `stale` flags, the line-comment count when the instance gives it, the review `html_url`, its API
+ * path, and the line-comments API path when the count is positive or unknown. A comment message gives the author,
+ * its `html_url`, and its API path. A CI status message gives the check context, its status, and its description.
+ * Read the full text on demand with `tea api <path>`, the browser, or `curl` with the token. Every review verdict
+ * (`APPROVED`, `REQUEST_CHANGES`, `COMMENT`) counts, whatever its reviewer; only the owner of the repository, its
+ * collaborators, and the account of the token count for comments.
  *
- * What it writes: `gitea-watch/watches.json` in Pi Pocket's data folder: the watches, the ids already told, and
- * the message count of each watch. The token is a secret setting and never leaves the server.
+ * What it writes: `gitea-watch/watches.json` in Pi Pocket's data folder: the watches, the ids of the statuses,
+ * comments, and reviews already told, and the message count of each watch. The token is a secret setting and never
+ * leaves the server.
  *
  * Known limits: nothing polls while the module is off or reloads, so a finding that came then arrives at the first
  * look after it loads again. The instance must be publicly resolvable, because the module reads it with
  * `host.fetchPublic`. A person with write rights through a team counts only when the API lists them as a
- * collaborator.
+ * collaborator. The comments and reviews lists use 50-item pages: a look reads the last page and walks back to
+ * page 1 or to a page with a valid pre-start candidate item, at most 20 pages (1000 items) per list including the
+ * page-1 request, and with no failure at the cap, so a long or busy list costs more requests per look. A page with
+ * a valid pre-start candidate stops the backward walk even when its id was told; a told id at or after the start
+ * second never stops it. Without a valid `X-Total-Count`, it reads forward until a page is not full or yields no
+ * new ids. An over-reported total steps back over empty pages and spends the 20-page budget, so a large
+ * over-report leaves newest items unread until the total is correct. A server clock that differs from Gitea's
+ * clock moves the quiet-start boundary by the difference.
  */
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -27,16 +43,12 @@ import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { Host, Web } from "./_pocket.d.ts";
 
-// The tool returns `output`, so the module needs version 2 of the extension API. A Pi Pocket before 0.18 does not load it.
+/** The tool returns `output`, so the module needs version 2 of the extension API. A Pi Pocket before 0.18 does not load it. */
 export const pocketApi = 2;
-
-// ─── The names of this module ─────────────────────────────────────────────────────────────────────────────────
 
 const extensionName = "gitea-watch";
 const toolName = "gitea_watch_pr";
 const commandName = "gitea-watch";
-
-// ─── The limits of a watch ───────────────────────────────────────────────────────────────────────────────────
 
 /** The messages one watch sends before it ends. */
 const MAX_MESSAGES = 10;
@@ -48,12 +60,14 @@ const IDLE_MS = 14 * 24 * 60 * 60 * 1000;
 const ALLOWED_MS = 10 * 60 * 1000;
 /** The messages one session gets from its watches in an hour. */
 const PER_HOUR = 10;
-/** The characters of a comment body that go into a message. */
-const BODY_MAX = 2000;
 /** The time one request to the instance may take. */
 const REQUEST_MS = 15_000;
-
-// ─── The state of a watch ───────────────────────────────────────────────────────────────────────────────────
+/** The largest poll interval in minutes that does not overflow the timer of the server. */
+const MAX_POLL_MINUTES = 35_791;
+/** The page size of the paginated list requests. */
+const PAGE_SIZE = 50;
+/** The most pages of one comments or reviews list that one look reads. */
+const MAX_PAGES = 20;
 
 /** One watch, as it lies in `watches.json`. */
 export type Watch = {
@@ -75,20 +89,32 @@ export type Watch = {
     lastNewAt: number;
     /** The messages the watch sent. */
     messages: number;
-    /** The ids of the CI statuses the session already got. */
+    /** The ids of the CI statuses the session already got, or that did not count. */
     toldStatusIds: number[];
     /** The ids of the comments the session already got, or that did not count. */
     toldCommentIds: number[];
+    /** The ids of the reviews the session already got, skipped as a non-verdict state, or saw as old. */
+    toldReviewIds: number[];
     /** The looks that failed in a row. */
     failures: number;
     /** The reason of the last error, for the message that ends the watch. */
     nextEndReason: string;
 };
 
-/** What one look found: a CI status or a comment. */
+/** What one look found: a CI status, a comment, or a submitted review. */
 export type Finding =
     | { kind: "status"; id: number; context: string; status: string; description: string }
-    | { kind: "comment"; id: number; author: string; body: string };
+    | { kind: "comment"; id: number; author: string; htmlUrl: string }
+    | {
+          kind: "review";
+          id: number;
+          reviewer: string;
+          state: string;
+          commentsCount: number | undefined;
+          dismissed: boolean;
+          stale: boolean;
+          htmlUrl: string;
+      };
 
 type PullRequest = {
     state?: string;
@@ -101,19 +127,30 @@ type CommitStatus = {
     status?: string;
     context?: string;
     description?: string;
+    created_at?: string | null;
 };
 
 type IssueComment = {
     id: number;
-    body?: string;
     user?: { login?: string };
+    created_at?: string | null;
+    html_url?: string;
+};
+
+type Review = {
+    id: number;
+    state?: string;
+    user?: { login?: string };
+    submitted_at?: string | null;
+    comments_count?: number | null;
+    dismissed?: boolean;
+    stale?: boolean;
+    html_url?: string;
 };
 
 type RepoInfo = { owner?: { login?: string } };
 type Collaborator = { login?: string };
 type Account = { login?: string };
-
-// ─── The settings ────────────────────────────────────────────────────────────────────────────────────────────
 
 type Settings = {
     /** The base URL of the instance, without a trailing slash. */
@@ -158,28 +195,61 @@ function readSettings(): { ok: true; settings: Settings } | { ok: false; missing
     if (missing.length > 0) {
         return { ok: false, missing };
     }
-    const clean = (url as string).trim().replace(/\/+$/, "");
-    let host: string;
+    const clean = (url as string).trim();
+    const cleanToken = (token as string).trim();
+    let parsed: URL;
     try {
-        host = new URL(clean).hostname;
+        parsed = new URL(clean);
     } catch {
         return { ok: false, missing: ["gitea_url"] };
     }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return { ok: false, missing: ["gitea_url"] };
+    }
+    if (parsed.username !== "" || parsed.password !== "") {
+        return { ok: false, missing: ["gitea_url"] };
+    }
+    const host = parsed.hostname;
+    const base = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+    const pollMinutes =
+        typeof minutes === "number" && Number.isSafeInteger(minutes) && minutes >= 1 && minutes <= MAX_POLL_MINUTES
+            ? minutes
+            : 5;
     return {
         ok: true,
         settings: {
-            url: clean,
-            token: token as string,
+            url: base,
+            token: cleanToken,
             host,
-            pollMinutes: typeof minutes === "number" && minutes >= 1 ? minutes : 5,
+            pollMinutes,
         },
     };
 }
 
-// ─── The pull request of a tool call ─────────────────────────────────────────────────────────────────────────
-
 /** A pull request, as the 3 forms of the tool name it. */
 export type PullRef = { owner: string; repo: string; index: number };
+
+/** The name rule of an owner or a repo: letters, digits, `_`, `.`, `-` only, and not all dots. */
+const validName = (name: string): boolean => /^[A-Za-z0-9_.-]+$/.test(name) && /[^.]/.test(name);
+
+/** True when a host text is non-empty and holds no whitespace, control character, or path separator. */
+const validHost = (host: string): boolean => host.length > 0 && !/[\s\u0000-\u001f\u007f-\u009f/\\]/.test(host);
+
+/** The rule of a pull request number: a positive safe integer. */
+const validIndex = (index: number): boolean => Number.isSafeInteger(index) && index > 0;
+
+/** The error of a pull request number that is not a positive safe integer. */
+const indexError = "the pull request number must be a positive whole number";
+
+/** The review state trimmed and uppercased when it is a string, or an empty string. */
+function normalizedState(state: unknown): string {
+    return typeof state === "string" ? state.trim().toUpperCase() : "";
+}
+
+/** The verdict state of a normalized review state, or undefined when it is not a verdict. */
+function verdictState(state: string): string | undefined {
+    return state === "APPROVED" || state === "REQUEST_CHANGES" || state === "COMMENT" ? state : undefined;
+}
 
 /**
  * The pull request of an argument: `owner/repo#number` or the URL of a pull request. A number alone does not name
@@ -193,9 +263,19 @@ export function parsePullRef(arg: string): { ok: true; ref: PullRef; host: strin
     if (/^\d+$/.test(text)) {
         return { ok: false, error: "give owner/repo#number or the URL of a pull request" };
     }
+    const nameError = "the owner and repo must use letters, digits, _, ., - only and must not be all dots";
     const address = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#(\d+)$/.exec(text);
     if (address !== null) {
-        return { ok: true, ref: { owner: address[1], repo: address[2], index: Number(address[3]) }, host: undefined };
+        const owner = address[1] ?? "";
+        const repo = address[2] ?? "";
+        if (!validName(owner) || !validName(repo)) {
+            return { ok: false, error: nameError };
+        }
+        const index = Number(address[3]);
+        if (!validIndex(index)) {
+            return { ok: false, error: indexError };
+        }
+        return { ok: true, ref: { owner, repo, index }, host: undefined };
     }
     if (/^https?:\/\//i.test(text)) {
         let url: URL;
@@ -205,10 +285,21 @@ export function parsePullRef(arg: string): { ok: true; ref: PullRef; host: strin
             return { ok: false, error: "that is not the URL of a pull request" };
         }
         const parts = url.pathname.split("/").filter((part) => part !== "");
-        if (parts.length < 4 || parts[2] !== "pulls" || !/^\d+$/.test(parts[3])) {
+        const owner = parts[0] ?? "";
+        const repo = parts[1] ?? "";
+        const kind = parts[2] ?? "";
+        const number = parts[3] ?? "";
+        if (parts.length !== 4 || kind !== "pulls" || !/^\d+$/.test(number)) {
             return { ok: false, error: "that URL is not the address of a pull request" };
         }
-        return { ok: true, ref: { owner: parts[0], repo: parts[1], index: Number(parts[3]) }, host: url.hostname };
+        if (!validName(owner) || !validName(repo)) {
+            return { ok: false, error: nameError };
+        }
+        const index = Number(number);
+        if (!validIndex(index)) {
+            return { ok: false, error: indexError };
+        }
+        return { ok: true, ref: { owner, repo, index }, host: url.hostname };
     }
     return { ok: false, error: "give owner/repo#number or the URL of a pull request" };
 }
@@ -224,13 +315,17 @@ export function resolvePullRef(
 ): { ok: true; ref: PullRef } | { ok: false; error: string } {
     const text = arg.trim();
     if (/^\d+$/.test(text)) {
+        const index = Number(text);
+        if (!validIndex(index)) {
+            return { ok: false, error: indexError };
+        }
         if (own === undefined) {
             return {
                 ok: false,
                 error: "this session's folder has no Git remote on the configured instance; give owner/repo#number",
             };
         }
-        return { ok: true, ref: { owner: own.owner, repo: own.repo, index: Number(text) } };
+        return { ok: true, ref: { owner: own.owner, repo: own.repo, index } };
     }
     const parsed = parsePullRef(text);
     if (!parsed.ok) {
@@ -249,7 +344,10 @@ export function parseRemote(url: string): { host: string; owner: string; repo: s
         return undefined;
     }
     const [, host, owner, repo] = match;
-    if (host === undefined || owner === undefined || repo === undefined || host === "" || owner === "" || repo === "") {
+    if (host === undefined || owner === undefined || repo === undefined || host === "") {
+        return undefined;
+    }
+    if (!validName(owner) || !validName(repo)) {
         return undefined;
     }
     return { host, owner, repo };
@@ -278,28 +376,79 @@ async function ownRepository(cwd: string, instanceHost: string): Promise<{ owner
     return undefined;
 }
 
-// ─── The findings of one look ───────────────────────────────────────────────────────────────────────────────
+/** The start second of a watch: the millisecond value rounded down to its second. */
+function startSecond(startedAt: number): number {
+    return Math.floor(startedAt / 1000) * 1000;
+}
+
+/** The time of an item in ms when it is a finite, non-zero date; else undefined. */
+function parsedTime(time: string | null | undefined): number | undefined {
+    if (time === undefined || time === null) {
+        return undefined;
+    }
+    const at = Date.parse(time);
+    return Number.isFinite(at) && at > 0 ? at : undefined;
+}
+
+/** True when a time is a valid, non-zero date strictly before the start second. */
+function isBeforeStart(time: string | null | undefined, startedAt: number): boolean {
+    const at = parsedTime(time);
+    return at !== undefined && at < startSecond(startedAt);
+}
 
 /**
- * What one look finds: the newest record of each CI context that the session did not get, and the comments of the
- * people who count that the session did not get. The comments of the others are ignored, and their ids go into
- * `ignored`, so they never come again.
+ * A time before the second of `startedAt`, or one that is missing or not a valid non-zero date, counts as old. API
+ * timestamps have second resolution, so an item in the same second as `startedAt` counts as new.
  */
-export function findingsOf(
-    statuses: readonly CommitStatus[],
-    comments: readonly IssueComment[],
-    toldStatusIds: readonly number[],
-    toldCommentIds: readonly number[],
-    allowed: ReadonlySet<string>,
-): { findings: Finding[]; ignored: number[] } {
+function isOld(time: string | null | undefined, startedAt: number): boolean {
+    const at = parsedTime(time);
+    return at === undefined || at < startSecond(startedAt);
+}
+
+/** The input of one call of `findingsOf`. */
+export type FindingsInput = {
+    statuses: readonly CommitStatus[];
+    comments: readonly IssueComment[];
+    reviews: readonly Review[];
+    toldStatusIds: readonly number[];
+    toldCommentIds: readonly number[];
+    toldReviewIds: readonly number[];
+    allowed: ReadonlySet<string>;
+    startedAt: number;
+};
+
+/**
+ * What one look finds: the newest record of each CI context that the session did not get, the comments of the
+ * people who count that the session did not get, and every unseen review verdict whatever its reviewer. Findings
+ * come in delivery order: review verdicts first, then comments, then CI statuses. The verdict states are
+ * `APPROVED`, `REQUEST_CHANGES`, and `COMMENT`, ignoring case. A `PENDING` review stays untold, so its
+ * submission reports with the same id later. Every other state, such as a `REQUEST_REVIEW` row, is ignored and
+ * marked told. Items before the start second of `startedAt`, or without a valid time, are old: the watch starts
+ * quiet, so their ids are ignored and marked told. An item in the start second counts as new. A comment of an
+ * outsider is ignored too.
+ */
+export function findingsOf(input: FindingsInput): {
+    findings: Finding[];
+    ignoredStatusIds: number[];
+    ignoredCommentIds: number[];
+    ignoredReviewIds: number[];
+} {
+    const { statuses, comments, reviews, toldStatusIds, toldCommentIds, toldReviewIds, allowed, startedAt } = input;
     const told = new Set(toldStatusIds);
     const toldComments = new Set(toldCommentIds);
-    const findings: Finding[] = [];
-    const ignored: number[] = [];
+    const toldReviews = new Set(toldReviewIds);
+    const statusFindings: Finding[] = [];
+    const commentFindings: Finding[] = [];
+    const reviewFindings: Finding[] = [];
+    const ignoredStatusIds: number[] = [];
+    const ignoredCommentIds: number[] = [];
+    const ignoredReviewIds: number[] = [];
 
-    // The newest record of a context is the state of that check; the older ones are history.
     const newest = new Map<string, CommitStatus>();
     for (const status of statuses) {
+        if (!Number.isSafeInteger(status.id)) {
+            continue;
+        }
         const context = status.context ?? "";
         const current = newest.get(context);
         if (current === undefined || status.id > current.id) {
@@ -310,7 +459,11 @@ export function findingsOf(
         if (told.has(status.id)) {
             continue;
         }
-        findings.push({
+        if (isOld(status.created_at, startedAt)) {
+            ignoredStatusIds.push(status.id);
+            continue;
+        }
+        statusFindings.push({
             kind: "status",
             id: status.id,
             context: status.context ?? "",
@@ -320,17 +473,62 @@ export function findingsOf(
     }
 
     for (const comment of [...comments].sort((a, b) => a.id - b.id)) {
+        if (!Number.isSafeInteger(comment.id)) {
+            continue;
+        }
         if (toldComments.has(comment.id)) {
             continue;
         }
         const author = comment.user?.login ?? "";
-        if (!allowed.has(author)) {
-            ignored.push(comment.id);
+        if (isOld(comment.created_at, startedAt) || !allowed.has(author)) {
+            ignoredCommentIds.push(comment.id);
             continue;
         }
-        findings.push({ kind: "comment", id: comment.id, author, body: comment.body ?? "" });
+        commentFindings.push({ kind: "comment", id: comment.id, author, htmlUrl: comment.html_url ?? "" });
     }
-    return { findings, ignored };
+
+    for (const review of [...reviews].sort((a, b) => a.id - b.id)) {
+        if (!Number.isSafeInteger(review.id)) {
+            continue;
+        }
+        if (toldReviews.has(review.id)) {
+            continue;
+        }
+        const rawState = normalizedState(review.state);
+        if (rawState === "PENDING") {
+            continue;
+        }
+        const state = verdictState(rawState);
+        if (state === undefined) {
+            ignoredReviewIds.push(review.id);
+            continue;
+        }
+        if (isOld(review.submitted_at, startedAt)) {
+            ignoredReviewIds.push(review.id);
+            continue;
+        }
+        reviewFindings.push({
+            kind: "review",
+            id: review.id,
+            reviewer: review.user?.login ?? "",
+            state,
+            commentsCount:
+                typeof review.comments_count === "number" &&
+                Number.isSafeInteger(review.comments_count) &&
+                review.comments_count >= 0
+                    ? review.comments_count
+                    : undefined,
+            dismissed: review.dismissed === true,
+            stale: review.stale === true,
+            htmlUrl: review.html_url ?? "",
+        });
+    }
+    return {
+        findings: [...reviewFindings, ...commentFindings, ...statusFindings],
+        ignoredStatusIds,
+        ignoredCommentIds,
+        ignoredReviewIds,
+    };
 }
 
 /**
@@ -356,18 +554,78 @@ export function endReason(watch: Watch, now: number): string | undefined {
     return undefined;
 }
 
-// ─── The file of the watches ────────────────────────────────────────────────────────────────────────────────
-
 function statePath(): string {
     const host = currentHost.host;
     return join(host?.dataDir ?? ".", "gitea-watch", "watches.json");
 }
 
+/**
+ * The watches of the JSON text of the file. Only an object with the required string and finite number fields (a
+ * positive safe integer `index` and a `startedAt` of at least 1000000000000 ms), an `owner` and `repo` that
+ * pass the name rule, and a valid `host` is a watch; other entries are skipped. A missing or non-array told list
+ * reads as an empty list, and told lists keep finite number ids only.
+ */
+export function parseState(text: string): Watch[] {
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(text);
+    } catch {
+        return [];
+    }
+    if (parsed === null || typeof parsed !== "object") {
+        return [];
+    }
+    const watches = (parsed as { watches?: unknown }).watches;
+    if (!Array.isArray(watches)) {
+        return [];
+    }
+    const stringFields = ["id", "host", "owner", "repo", "by", "state", "nextEndReason"];
+    const numberFields = ["index", "conversationId", "startedAt", "lastNewAt", "messages", "failures"];
+    const toldIds = (value: unknown): number[] =>
+        Array.isArray(value)
+            ? value.filter((id): id is number => typeof id === "number" && Number.isFinite(id))
+            : [];
+    return watches
+        .filter((watch): watch is Watch => {
+            if (watch === null || typeof watch !== "object" || Array.isArray(watch)) {
+                return false;
+            }
+            const entry = watch as Record<string, unknown>;
+            const stringsOk =
+                stringFields.every((field) => typeof entry[field] === "string") &&
+                validName(entry.owner as string) &&
+                validName(entry.repo as string) &&
+                validHost(entry.host as string);
+            const numbersOk =
+                numberFields.every((field) => typeof entry[field] === "number" && Number.isFinite(entry[field])) &&
+                validIndex(entry.index as number) &&
+                (entry.startedAt as number) >= 1_000_000_000_000;
+            return stringsOk && numbersOk;
+        })
+        .map((watch) => ({
+            id: watch.id,
+            host: watch.host,
+            owner: watch.owner,
+            repo: watch.repo,
+            index: watch.index,
+            conversationId: watch.conversationId,
+            by: watch.by,
+            state: watch.state,
+            startedAt: watch.startedAt,
+            lastNewAt: watch.lastNewAt,
+            messages: watch.messages,
+            toldStatusIds: toldIds(watch.toldStatusIds),
+            toldCommentIds: toldIds(watch.toldCommentIds),
+            toldReviewIds: toldIds(watch.toldReviewIds),
+            failures: watch.failures,
+            nextEndReason: watch.nextEndReason,
+        }));
+}
+
 /** The watches of the file. A file that is not there holds no watch. */
 async function readState(): Promise<Watch[]> {
     try {
-        const parsed = JSON.parse(await readFile(statePath(), "utf8")) as { watches?: unknown };
-        return Array.isArray(parsed.watches) ? (parsed.watches as Watch[]) : [];
+        return parseState(await readFile(statePath(), "utf8"));
     } catch {
         return [];
     }
@@ -430,8 +688,6 @@ async function removeWatch(id: string): Promise<boolean> {
     });
 }
 
-// ─── The timers of the watches ──────────────────────────────────────────────────────────────────────────────
-
 const timers = new Map<string, ReturnType<typeof setInterval>>();
 
 function disarm(id: string): void {
@@ -442,20 +698,20 @@ function disarm(id: string): void {
     }
 }
 
+/** Arms the timer of a watch. `unref()` keeps the timer from holding the server alive on its own. */
 function arm(watch: Watch, minutes: number): void {
     disarm(watch.id);
     const timer = setInterval(() => {
         void look(watch.id);
     }, Math.max(1, minutes) * 60_000);
-    // The timer must not keep the server alive on its own.
     timer.unref();
     timers.set(watch.id, timer);
 }
 
-// ─── The reads of the instance ───────────────────────────────────────────────────────────────────────────────
+type HttpError = Error & { status: number };
 
 /** One GET request to the instance. The token goes in the header and in nothing else. */
-async function gitea<T>(settings: Settings, path: string): Promise<T> {
+async function fetchGitea(settings: Settings, path: string) {
     const host = currentHost.host;
     if (host === undefined || typeof host.fetchPublic !== "function") {
         throw new Error("this Pi Pocket cannot read a public address");
@@ -465,28 +721,138 @@ async function gitea<T>(settings: Settings, path: string): Promise<T> {
         timeoutMs: REQUEST_MS,
     });
     if (!response.ok) {
-        throw new Error(`Gitea answered ${response.status} for ${path}`);
+        const error = new Error(`Gitea answered ${response.status} for ${path}`) as HttpError;
+        error.status = response.status;
+        throw error;
     }
-    return (await response.json()) as T;
+    return response;
+}
+
+async function gitea<T>(settings: Settings, path: string): Promise<T> {
+    return (await fetchGitea(settings, path)).json() as Promise<T>;
+}
+
+/** A GET whose response also gives the total count of the list in `X-Total-Count`, when the instance sends it. */
+async function giteaWithTotal<T>(
+    settings: Settings,
+    path: string,
+): Promise<{ data: T; total: number | undefined }> {
+    const response = await fetchGitea(settings, path);
+    const header = response.headers?.get?.("X-Total-Count") ?? "";
+    const clean = header.trim();
+    const parsed = /^\d+$/.test(clean) ? Number(clean) : Number.NaN;
+    const total = Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+    return { data: (await response.json()) as T, total };
 }
 
 /**
- * The people whose comments count: the owner of the repository, its collaborators, and the account of the token.
- * The set is kept for ten minutes.
+ * Reads a paginated list of comments or reviews. With a valid `X-Total-Count`, it collects the first page-1
+ * response, starts at the last page, and walks back page by page. The backward walk stops at page 1, at a page that
+ * holds a candidate item with a valid time strictly before the start second (even when that item's id was told), or
+ * after `MAX_PAGES` pages of a list with no failure. A told id at or after the start second, a non-candidate item,
+ * or an item without a valid time never stops it. An empty page from an overreported total steps back a page
+ * instead of stopping. Without a valid header, it reads forward from page 1 until a page is not full, yields no new
+ * ids, or reaches `MAX_PAGES`. Items are deduped by id. A 404 on the first request counts as an empty list only
+ * when `firstPage404IsEmpty` is set; a 404 on a later page throws.
  */
+async function giteaList<T extends { id: number }>(
+    settings: Settings,
+    basePath: string,
+    startedAt: number,
+    timeOf: (item: T) => string | null | undefined,
+    options: { isCandidate?: (item: T) => boolean; firstPage404IsEmpty?: boolean } = {},
+): Promise<T[]> {
+    const items = new Map<number, T>();
+    const collect = (list: T[]): number => {
+        let added = 0;
+        for (const item of list) {
+            if (!items.has(item.id)) {
+                items.set(item.id, item);
+                added += 1;
+            }
+        }
+        return added;
+    };
+    const pagePath = (page?: number) =>
+        page === undefined ? `${basePath}?limit=${PAGE_SIZE}` : `${basePath}?limit=${PAGE_SIZE}&page=${page}`;
+    let first: { data: T[]; total: number | undefined };
+    try {
+        first = await giteaWithTotal<T[]>(settings, pagePath());
+    } catch (error) {
+        if (options.firstPage404IsEmpty === true && (error as { status?: unknown }).status === 404) {
+            return [];
+        }
+        throw error;
+    }
+    let fetched = 1;
+    const fetchPage = async (page: number): Promise<T[] | undefined> => {
+        if (fetched >= MAX_PAGES) {
+            return undefined;
+        }
+        fetched += 1;
+        return gitea<T[]>(settings, pagePath(page));
+    };
+    const isOldPage = (list: T[]): boolean =>
+        list.some((item) => {
+            if (options.isCandidate !== undefined && !options.isCandidate(item)) {
+                return false;
+            }
+            return isBeforeStart(timeOf(item), startedAt);
+        });
+    if (first.total === undefined) {
+        let list = first.data;
+        collect(list);
+        let page = 1;
+        while (list.length >= PAGE_SIZE) {
+            page += 1;
+            const next = await fetchPage(page);
+            if (next === undefined) {
+                break;
+            }
+            list = next;
+            if (collect(list) === 0) {
+                break;
+            }
+        }
+        return [...items.values()];
+    }
+    const lastPage = Math.max(1, Math.ceil(first.total / PAGE_SIZE));
+    collect(first.data);
+    let page = lastPage;
+    while (page > 1) {
+        const list = await fetchPage(page);
+        if (list === undefined) {
+            break;
+        }
+        if (list.length === 0) {
+            page -= 1;
+            continue;
+        }
+        collect(list);
+        if (isOldPage(list)) {
+            break;
+        }
+        page -= 1;
+    }
+    return [...items.values()];
+}
+
 const allowedCache = new Map<string, { at: number; logins: Set<string> }>();
 
+/**
+ * The people whose comments count: the owner of the repository, its collaborators, and the account of the token.
+ * A refused `/api/v1/user` call is ignored and does not fail the look. The set is kept for ten minutes.
+ */
 async function allowedLogins(watch: Watch, settings: Settings): Promise<Set<string>> {
     const key = `${watch.owner}/${watch.repo}`;
     const cached = allowedCache.get(key);
     if (cached !== undefined && Date.now() - cached.at < ALLOWED_MS) {
         return cached.logins;
     }
-    const base = `/api/v1/repos/${watch.owner}/${watch.repo}`;
+    const base = repoBase(watch);
     const [repo, collaborators, account] = await Promise.all([
         gitea<RepoInfo>(settings, base),
-        gitea<Collaborator[]>(settings, `${base}/collaborators?limit=50`),
-        // The account of the token is the person who set the watch up. A server that refuses it does not fail the look.
+        gitea<Collaborator[]>(settings, `${base}/collaborators?limit=${PAGE_SIZE}`),
         gitea<Account>(settings, "/api/v1/user").catch(() => undefined),
     ]);
     const logins = new Set<string>();
@@ -505,12 +871,17 @@ async function allowedLogins(watch: Watch, settings: Settings): Promise<Set<stri
     return logins;
 }
 
-// ─── The delivery to the session ────────────────────────────────────────────────────────────────────────────
-
 /** What the inbox did with a message. */
 type Delivery = "sent" | "already" | "kept" | "dropped";
 
-/** Sends one message to the session of the watch. The key keeps it from going twice. */
+/** The inbox refusal statuses that mean "later": the item stays untold and retries with the same key. */
+const KEPT_DELIVERY_STATUSES: readonly number[] = [429, 409, 503, 410];
+
+/**
+ * Sends one message to the session of the watch. The key keeps it from going twice. A refusal with status 429,
+ * 409, 503, or 410 means "later": the item stays untold and retries with the same key at the next look. Any other
+ * failure drops the item.
+ */
 async function deliver(watch: Watch, key: string, payload: string): Promise<Delivery> {
     const inbox = currentHost.host?.inbox;
     if (inbox?.deliver === undefined) {
@@ -529,36 +900,113 @@ async function deliver(watch: Watch, key: string, payload: string): Promise<Deli
         return result.sent ? "sent" : "already";
     } catch (error) {
         const status = (error as { status?: unknown }).status;
-        // 429, 409, 503, and 410 mean "later": the item stays untold, and the same key goes again.
-        if (status === 429 || status === 409 || status === 503 || status === 410) {
+        if (typeof status === "number" && KEPT_DELIVERY_STATUSES.includes(status)) {
             return "kept";
         }
         return "dropped";
     }
 }
 
-/** The message of a finding: the address of the pull request, and what changed. */
-function payloadFor(watch: Watch, finding: Finding): string {
-    const head = `Gitea pull request ${watch.owner}/${watch.repo}#${watch.index} on ${watch.host}`;
-    if (finding.kind === "status") {
-        const lines = [head, `New CI status for ${finding.context}: ${finding.status}`];
-        if (finding.description !== "") {
-            lines.push(finding.description);
-        }
-        return lines.join("\n");
-    }
-    return [head, `New comment from ${finding.author}:`, ...quoteLines(finding.body)].join("\n");
-}
-
-/** The lines of a comment, as a quote. The text comes from outside, so no tag of it survives. */
-function quoteLines(body: string): string[] {
+/** Applies one defang layer to outgoing text when the host gives one. */
+function defangText(message: string): string {
     const host = currentHost.host;
-    const clean = typeof host?.text?.defang === "function" ? host.text.defang(body) : body;
-    const cut = clean.length > BODY_MAX ? `${clean.slice(0, BODY_MAX)}\n(cut here)` : clean;
-    return cut.split("\n").map((line) => `> ${line}`);
+    return typeof host?.text?.defang === "function" ? host.text.defang(message) : message;
 }
 
-// ─── The look of a watch ────────────────────────────────────────────────────────────────────────────────────
+/** Replaces line breaks (CR, LF, U+2028, U+2029) in a remote field with a space, so it cannot add a line. */
+function oneLine(value: string): string {
+    return value.replace(/[\r\n\u2028\u2029]+/g, " ");
+}
+
+/**
+ * The minimal message of a finding: the address of the pull request and what changed, with links instead of body
+ * text. `baseUrl` is the configured URL of the instance, from which the API paths are made absolute. The text
+ * comes from outside, so one defang layer goes over the final message.
+ */
+export function payloadFor(watch: Watch, finding: Finding, baseUrl: string): string {
+    const head = `Gitea pull request ${watch.owner}/${watch.repo}#${watch.index} on ${oneLine(watch.host)}`;
+    const base = `${baseUrl}${repoBase(watch)}`;
+    const viewFallback = `${baseUrl}/${watch.owner}/${watch.repo}/pulls/${watch.index}`;
+    let viewOrigin = "";
+    try {
+        viewOrigin = new URL(baseUrl).origin;
+    } catch {}
+    const viewOf = (htmlUrl: string): string => {
+        try {
+            const url = new URL(htmlUrl);
+            const http = url.protocol === "http:" || url.protocol === "https:";
+            if (http && viewOrigin !== "" && url.origin === viewOrigin) {
+                return oneLine(`${url.origin}${url.pathname}`);
+            }
+        } catch {}
+        return oneLine(viewFallback);
+    };
+    let message: string;
+    if (finding.kind === "status") {
+        const lines = [
+            head,
+            `New CI status for ${oneLine(finding.context)}: ${oneLine(finding.status)}`,
+        ];
+        if (finding.description !== "") {
+            lines.push(oneLine(finding.description));
+        }
+        message = lines.join("\n");
+    } else if (finding.kind === "comment") {
+        const view = viewOf(finding.htmlUrl);
+        message = [
+            head,
+            `New comment from ${oneLine(finding.author)}`,
+            `View: ${view}`,
+            `API: ${base}/issues/comments/${finding.id}`,
+        ].join("\n");
+    } else {
+        const flags = [finding.dismissed ? "dismissed" : "", finding.stale ? "stale" : ""].filter(
+            (flag) => flag !== "",
+        );
+        const state = oneLine(flags.length > 0 ? `${finding.state} (${flags.join(", ")})` : finding.state);
+        const view = viewOf(finding.htmlUrl);
+        const lines = [head, `New review from ${oneLine(finding.reviewer)}: ${state}`];
+        if (finding.commentsCount !== undefined) {
+            lines.push(`Line comments: ${finding.commentsCount}`);
+        }
+        lines.push(`View: ${view}`);
+        lines.push(`API: ${base}/pulls/${watch.index}/reviews/${finding.id}`);
+        if (finding.commentsCount === undefined || finding.commentsCount > 0) {
+            lines.push(`Comments API: ${base}/pulls/${watch.index}/reviews/${finding.id}/comments`);
+        }
+        message = lines.join("\n");
+    }
+    return defangText(message);
+}
+
+/** The base path of a repository on the instance. */
+function repoBase(watch: Pick<Watch, "owner" | "repo">): string {
+    return `/api/v1/repos/${watch.owner}/${watch.repo}`;
+}
+
+/** The path of the reviews list of a watch. */
+function reviewsPath(watch: Pick<Watch, "owner" | "repo" | "index">): string {
+    return `${repoBase(watch)}/pulls/${watch.index}/reviews`;
+}
+
+/** The path of the comments list of a watch. */
+function commentsPath(watch: Pick<Watch, "owner" | "repo" | "index">): string {
+    return `${repoBase(watch)}/issues/${watch.index}/comments`;
+}
+
+/** The path of the CI statuses of a commit. */
+function statusesPath(watch: Pick<Watch, "owner" | "repo">, sha: string): string {
+    return `${repoBase(watch)}/commits/${sha}/statuses?limit=${PAGE_SIZE}`;
+}
+
+/** The durable key of one finding of a watch. */
+function findingKey(
+    watch: Pick<Watch, "owner" | "repo" | "index">,
+    kind: Finding["kind"],
+    id: number,
+): string {
+    return `gitea-watch-${watch.owner}-${watch.repo}-${watch.index}-${kind}-${id}`;
+}
 
 /** The words of an error, without the token: the errors of the module never hold it. */
 function errorText(error: unknown): string {
@@ -571,9 +1019,9 @@ function errorText(error: unknown): string {
 async function fail(watch: Watch, reason: string): Promise<void> {
     watch.failures += 1;
     watch.nextEndReason = reason;
-    const reason2 = endReason(watch, Date.now());
-    if (reason2 !== undefined) {
-        await endWatch(watch, reason2);
+    const end = endReason(watch, Date.now());
+    if (end !== undefined) {
+        await endWatch(watch, end);
         return;
     }
     await saveWatch(watch);
@@ -585,25 +1033,34 @@ async function endWatch(watch: Watch, reason: string): Promise<void> {
     if (!(await removeWatch(watch.id))) {
         return;
     }
-    await deliver(
-        watch,
-        `gitea-watch-${watch.id}-end`,
-        `Gitea pull request ${watch.owner}/${watch.repo}#${watch.index} on ${watch.host}\nThe watch ended: ${reason}. It sent ${watch.messages} message(s).`,
-    );
+    const message = `Gitea pull request ${watch.owner}/${watch.repo}#${watch.index} on ${oneLine(watch.host)}\nThe watch ended: ${oneLine(reason)}. It sent ${watch.messages} message(s).`;
+    await deliver(watch, `gitea-watch-${watch.id}-end`, defangText(message));
 }
 
-/** One look: the pull request, its CI, and its comments. */
-async function look(id: string): Promise<void> {
+const inFlight = new Set<string>();
+
+/** One look at a time for each watch: a look that overlaps a running look of the same watch returns at once. */
+export async function look(id: string): Promise<void> {
+    if (inFlight.has(id)) {
+        return;
+    }
+    inFlight.add(id);
+    try {
+        await lookOnce(id);
+    } finally {
+        inFlight.delete(id);
+    }
+}
+
+async function lookOnce(id: string): Promise<void> {
     const read = readSettings();
     if (!read.ok) {
-        // Without the settings the module polls nothing.
         return;
     }
     const settings = read.settings;
     const watches = await readState();
     const watch = watches.find((each) => each.id === id);
     if (watch === undefined) {
-        // The watch was stopped while this look waited.
         disarm(id);
         return;
     }
@@ -612,7 +1069,7 @@ async function look(id: string): Promise<void> {
         return;
     }
     try {
-        const base = `/api/v1/repos/${watch.owner}/${watch.repo}`;
+        const base = repoBase(watch);
         const pull = await gitea<PullRequest>(settings, `${base}/pulls/${watch.index}`);
         const merged = pull.merged === true;
         if (merged || pull.state === "closed") {
@@ -623,30 +1080,63 @@ async function look(id: string): Promise<void> {
         watch.state = "open";
 
         const sha = pull.head?.sha;
+        const validSha = typeof sha === "string" && /^[0-9a-f]{7,64}$/i.test(sha) ? sha : undefined;
         const statuses =
-            sha === undefined ? [] : await gitea<CommitStatus[]>(settings, `${base}/commits/${sha}/statuses?limit=50`);
-        const comments = await gitea<IssueComment[]>(settings, `${base}/issues/${watch.index}/comments?limit=50`);
+            validSha === undefined ? [] : await gitea<CommitStatus[]>(settings, statusesPath(watch, validSha));
+        const comments = await giteaList<IssueComment>(
+            settings,
+            commentsPath(watch),
+            watch.startedAt,
+            (comment) => comment.created_at,
+        );
+        const reviews = await giteaList<Review>(
+            settings,
+            reviewsPath(watch),
+            watch.startedAt,
+            (review) => review.submitted_at,
+            {
+                isCandidate: (review) => verdictState(normalizedState(review.state)) !== undefined,
+                firstPage404IsEmpty: true,
+            },
+        );
         const allowed = await allowedLogins(watch, settings);
         watch.failures = 0;
 
-        const { findings, ignored } = findingsOf(statuses, comments, watch.toldStatusIds, watch.toldCommentIds, allowed);
-        watch.toldCommentIds = [...watch.toldCommentIds, ...ignored];
+        const { findings, ignoredStatusIds, ignoredCommentIds, ignoredReviewIds } = findingsOf({
+            statuses,
+            comments,
+            reviews,
+            toldStatusIds: watch.toldStatusIds,
+            toldCommentIds: watch.toldCommentIds,
+            toldReviewIds: watch.toldReviewIds,
+            allowed,
+            startedAt: watch.startedAt,
+        });
+        watch.toldStatusIds = [...watch.toldStatusIds, ...ignoredStatusIds];
+        watch.toldCommentIds = [...watch.toldCommentIds, ...ignoredCommentIds];
+        watch.toldReviewIds = [...watch.toldReviewIds, ...ignoredReviewIds];
         for (const finding of findings) {
-            const kind = finding.kind === "status" ? "status" : "comment";
-            const key = `gitea-watch-${watch.owner}-${watch.repo}-${watch.index}-${kind}-${finding.id}`;
-            const result = await deliver(watch, key, payloadFor(watch, finding));
+            if (watch.messages >= MAX_MESSAGES) {
+                break;
+            }
+            const key = findingKey(watch, finding.kind, finding.id);
+            const result = await deliver(watch, key, payloadFor(watch, finding, settings.url));
             if (result === "kept") {
-                // The inbox refused it: the item stays untold, and the same key goes again at the next look.
                 continue;
             }
             if (finding.kind === "status") {
                 watch.toldStatusIds = [...watch.toldStatusIds, finding.id];
-            } else {
+            } else if (finding.kind === "comment") {
                 watch.toldCommentIds = [...watch.toldCommentIds, finding.id];
+            } else {
+                watch.toldReviewIds = [...watch.toldReviewIds, finding.id];
             }
             if (result === "sent") {
                 watch.messages += 1;
                 watch.lastNewAt = Date.now();
+                if (watch.messages >= MAX_MESSAGES) {
+                    break;
+                }
             }
         }
 
@@ -661,13 +1151,14 @@ async function look(id: string): Promise<void> {
     }
 }
 
-// ─── The module ──────────────────────────────────────────────────────────────────────────────────────────────
-
 /** The token that core hides, and the way to stop hiding it. */
 let hiddenToken = "";
 let unhide: (() => void) | undefined;
 
-/** Hides the token, so that it cannot reach a transcript or a log line by accident. */
+/**
+ * Hides the token, so that it cannot reach a transcript or a log line by accident. A failed hide still keeps the
+ * token out of every message and error, because the module never includes it.
+ */
 function hideToken(token: string): void {
     if (token === hiddenToken) {
         return;
@@ -683,9 +1174,7 @@ function hideToken(token: string): void {
     }
     try {
         unhide = host.hide({ value: token, label: "gitea token" });
-    } catch {
-        // A token too short to hide is not hidden; it stays out of every message all the same.
-    }
+    } catch {}
 }
 
 /** The tool of the module: it starts a watch of one pull request. */
@@ -703,8 +1192,10 @@ const watchTool = defineTool({
         const host = currentHost.host;
         const read = readSettings();
         if (!read.ok) {
+            const names = read.missing.join(" and ");
+            const phrase = read.missing.length === 1 ? `the setting ${names} is` : `the settings ${names} are`;
             throw new Error(
-                `gitea-watch cannot start: the setting ${read.missing.join(" and ")} is not set. Set it in Menu → Extensions → gitea-watch.`,
+                `gitea-watch cannot start: ${phrase} not set. Set it in Menu → Extensions → gitea-watch.`,
             );
         }
         const settings = read.settings;
@@ -753,6 +1244,7 @@ const watchTool = defineTool({
             messages: 0,
             toldStatusIds: [],
             toldCommentIds: [],
+            toldReviewIds: [],
             failures: 0,
             nextEndReason: "",
         };
@@ -763,20 +1255,21 @@ const watchTool = defineTool({
             output: [
                 {
                     type: "text" as const,
-                    text: `Watching ${watch.host}/${watch.owner}/${watch.repo}#${watch.index} every ${settings.pollMinutes} minute(s). This session gets a message for each new CI status and each new comment from the owner of the repository, a collaborator, or the account of the token. The watch ends when the pull request is merged or closed, after ${MAX_MESSAGES} messages, after two weeks with nothing new, or after ${MAX_FAILURES} failed looks. The command /gitea-watch lists the watches and stops one.`,
+                    text: `Watching ${watch.host}/${watch.owner}/${watch.repo}#${watch.index} every ${settings.pollMinutes} minute(s). This session gets a message for each new CI status, each new comment from the owner of the repository, a collaborator, or the account of the token, and each submitted review whatever its reviewer. Existing items are ignored. The watch ends when the pull request is merged or closed, after ${MAX_MESSAGES} messages, after two weeks with nothing new, or after ${MAX_FAILURES} failed looks. The command /gitea-watch lists the watches and stops one.`,
                 },
             ],
         };
     },
 });
 
-/** Creates the extension. */
+/**
+ * Creates the extension. The inbox (0.29.0), the settings (0.22.0), and the folder of a session (0.28.0) are needed;
+ * an older server gets the extension and nothing else.
+ */
 export default function createGiteaWatch(host: Host, web: Web): ReturnType<typeof defineExtension> {
     currentHost.host = host;
     currentWeb.web = web;
 
-    // The inbox (0.29.0), the settings (0.22.0), and the folder of a session (0.28.0) are needed. An older server
-    // gets the extension and nothing else.
     if (
         typeof host.inbox?.deliver !== "function" ||
         typeof web.settings !== "function" ||
@@ -791,7 +1284,7 @@ export default function createGiteaWatch(host: Host, web: Web): ReturnType<typeo
         {
             name: "gitea_url",
             label: "Gitea URL",
-            description: "The base URL of the Gitea instance, for example https://git.ai2iu.com.",
+            description: "The http or https base URL of the Gitea instance, for example https://git.ai2iu.com.",
             type: "text",
             placeholder: "https://git.ai2iu.com",
         },
@@ -805,10 +1298,11 @@ export default function createGiteaWatch(host: Host, web: Web): ReturnType<typeo
         {
             name: "poll_minutes",
             label: "Minutes between two looks",
-            description: "How often the module reads the pull request, its CI, and its comments.",
+            description: "How often the module reads the pull request, its CI, its comments, and its reviews.",
             type: "number",
             default: 5,
             min: 1,
+            max: 35791,
         },
     ]);
 
@@ -877,8 +1371,6 @@ export default function createGiteaWatch(host: Host, web: Web): ReturnType<typeo
         }
     });
 
-    // The watches of the file poll again after a load or a restart. The first look comes at once, so a finding
-    // that came while the module was off arrives without waiting for the first interval.
     void (async () => {
         const again = readSettings();
         const minutes = again.ok ? again.settings.pollMinutes : 5;
