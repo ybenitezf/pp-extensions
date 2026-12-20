@@ -18,6 +18,7 @@
  */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
     defineDoc,
     defineDocFamily,
@@ -25,8 +26,8 @@ import {
     hook,
     ToolTask,
 } from "@earendil-works/pi-durable";
-import type { ConversationId, DocumentReader, HookApi, ToolHookCall, Tx } from "@earendil-works/pi-durable";
-import type { Host, Web, WebRequest } from "./_pocket.d.ts";
+import type { ConversationId, DocumentReader, HookApi, TaskId, ToolHookCall, Tx } from "@earendil-works/pi-durable";
+import type { AskAnswer, AskRequest, Host, Web, WebRequest } from "./_pocket.d.ts";
 
 // ─── The repository-to-project table (spec: the mapping rule (c)) ────────────────────────────────────────────
 
@@ -93,6 +94,19 @@ const IdsDoc = defineDoc<IdsValue>({
 // The web and host of this version, set while the module loads and read by the hook and the route.
 let currentHost: Host | undefined;
 let currentWeb: Web | undefined;
+
+/**
+ * Whether this server can show a question card: `host.ask` exists, and its `AskField` can carry `choices`
+ * and `other` (Pi Pocket 0.27 or later). On an older server the module asks nothing and books as today.
+ */
+function askReady(): boolean {
+    const host = currentHost;
+    if (typeof host?.ask !== "function") {
+        return false;
+    }
+    const version = /^(\d+)\.(\d+)/.exec(String(host.pocketVersion ?? ""));
+    return version !== null && (Number(version[1]) > 0 || Number(version[2]) >= 27);
+}
 
 // ─── Settings ──────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -246,14 +260,58 @@ function note(session: number, at: number, text: string): void {
 }
 
 function dropSession(session: number): void {
+    const mappedSession = sessionOf(session);
     sessionTicks.delete(session);
     sessionTexts.delete(session);
+    sessionQuestions.delete(session);
+    sessionQuestions.delete(mappedSession);
     convToSession.delete(session);
     for (const [conversation, mapped] of convToSession) {
         if (mapped === session) {
+            sessionQuestions.delete(mapped);
             convToSession.delete(conversation);
         }
     }
+}
+
+// ─── The question card's per-session state, in memory only ────────────────────────────────────────────────
+
+type SessionAnswer = "tracking" | "not-billable" | { ref: string };
+type SessionQuestion = { state: "waiting" } | { state: "answered"; answer: SessionAnswer };
+
+/**
+ * The question state of each session, kept in memory only: `host.ask` values are never written to a memo or a
+ * document, and a restart drops them so held blocks book by rules (b) to (d) at the day flush.
+ */
+const sessionQuestions = new Map<number, SessionQuestion>();
+
+/** A block is held while its session's question card waits; the day-end flush ignores the hold. */
+export function holdBlock(question: SessionQuestion | undefined, dayEnded: boolean): boolean {
+    return question?.state === "waiting" && !dayEnded;
+}
+
+/** True after the person answered "Not billable this session". */
+function isNotBillable(session: number): boolean {
+    const question = sessionQuestions.get(session);
+    return question?.state === "answered" && question.answer === "not-billable";
+}
+
+/**
+ * Whether a block stays in the day document: a not-billable answer removes the session's blocks that have not
+ * posted, so they post nothing and make no dry-run record. Exported so a check can call it.
+ */
+export function blockRemains(block: Block, question: SessionQuestion | undefined): boolean {
+    const notBillable = question?.state === "answered" && question.answer === "not-billable";
+    return !notBillable || block.state === "posted";
+}
+
+/** The typed reference of an answered card, if the person typed one. */
+function typedRef(session: number): string | undefined {
+    const question = sessionQuestions.get(session);
+    if (question?.state !== "answered" || typeof question.answer !== "object") {
+        return undefined;
+    }
+    return question.answer.ref;
 }
 
 // ─── Days and times ────────────────────────────────────────────────────────────────────────────────────────
@@ -334,7 +392,14 @@ async function kimaiRows(s: KimaiSettings, path: string): Promise<Record<string,
 
 // ─── The mapping rules (task 4.1) ──────────────────────────────────────────────────────────────────────────
 
-type Mapping = { projectId: number; projectName: string; activityId: number; activityName: string; note?: string };
+type Mapping = {
+    projectId: number;
+    projectName: string;
+    activityId: number;
+    activityName: string;
+    note?: string;
+    rule: "a" | "b" | "c" | "d";
+};
 
 function projectNamed(ids: IdsValue, name: string): { id: number; name: string } | undefined {
     return ids.projects.find((p) => p.name === name);
@@ -344,29 +409,73 @@ function firstActivityOf(ids: IdsValue, projectId: number): { id: number; name: 
     return ids.activities.find((a) => a.visible && a.project === projectId);
 }
 
+/** Resolves a FIZZY card or Gitea issue reference with the project of rule (a) or (b). */
+function resolveRef(ids: IdsValue, repo: string, ref: string): Mapping | undefined {
+    if (/^FIZZY-\d+$/.test(ref)) {
+        const card = ids.activities.find((a) => a.visible && a.name.includes(ref));
+        if (card === undefined) {
+            return undefined;
+        }
+        const project =
+            card.project === null
+                ? projectNamed(ids, REPO_PROJECTS[repo] ?? DEFAULT_PROJECT)
+                : ids.projects.find((p) => p.id === card.project);
+        if (project === undefined) {
+            return undefined;
+        }
+        return {
+            projectId: project.id,
+            projectName: project.name,
+            activityId: card.id,
+            activityName: card.name,
+            rule: "a",
+        };
+    }
+    const issue = /#(\d+)$/.exec(ref);
+    if (issue === null) {
+        return undefined;
+    }
+    const tableProject = REPO_PROJECTS[repo];
+    const tableId = tableProject === undefined ? undefined : projectNamed(ids, tableProject)?.id;
+    if (tableId === undefined) {
+        return undefined;
+    }
+    const found = ids.activities.find(
+        (a) => a.visible && a.project === tableId && a.name.includes(`#${issue[1]}`),
+    );
+    if (found === undefined) {
+        return undefined;
+    }
+    return {
+        projectId: tableId,
+        projectName: tableProject!,
+        activityId: found.id,
+        activityName: found.name,
+        rule: "b",
+    };
+}
+
 /**
- * The fixed order of the spec: (a) a FIZZY card reference, (b) a Gitea issue reference of the repository's
- * project, (c) the repository table, (d) any available activity of the table's project, or of the default
- * project for an unknown repository, with the no-card note. A rule that resolves nothing falls through.
+ * The fixed order of the spec: (a′) the card or issue that the person typed into the session's question card,
+ * (a) a FIZZY card reference, (b) a Gitea issue reference of the repository's project, (c) the repository
+ * table, (d) any available activity of the table's project, or of the default project for an unknown
+ * repository, with the no-card note. A rule that resolves nothing falls through.
  */
-function mapBlock(ids: IdsValue, block: Block): Mapping | undefined {
+export function mapBlock(ids: IdsValue, block: Block, reference?: string): Mapping | undefined {
+    // (a′) the typed answer: the same resolution as a FIZZY card or a Gitea issue reference.
+    if (reference !== undefined) {
+        const typed = resolveRef(ids, block.repo, reference);
+        if (typed !== undefined) {
+            return typed;
+        }
+    }
+
     // (a) a FIZZY card reference: the activity whose name carries it.
     for (const ref of block.refs) {
         if (/^FIZZY-\d+$/.test(ref)) {
-            const card = ids.activities.find((a) => a.visible && a.name.includes(ref));
+            const card = resolveRef(ids, block.repo, ref);
             if (card !== undefined) {
-                const project =
-                    card.project === null
-                        ? projectNamed(ids, REPO_PROJECTS[block.repo] ?? DEFAULT_PROJECT)
-                        : ids.projects.find((p) => p.id === card.project);
-                if (project !== undefined) {
-                    return {
-                        projectId: project.id,
-                        projectName: project.name,
-                        activityId: card.id,
-                        activityName: card.name,
-                    };
-                }
+                return card;
             }
         }
     }
@@ -375,21 +484,11 @@ function mapBlock(ids: IdsValue, block: Block): Mapping | undefined {
     const tableId = tableProject === undefined ? undefined : projectNamed(ids, tableProject)?.id;
 
     // (b) a Gitea issue reference: an activity of the repository's project whose name carries it.
-    if (tableId !== undefined) {
-        for (const ref of block.refs) {
-            const issue = /#(\d+)$/.exec(ref);
-            if (issue !== null) {
-                const found = ids.activities.find(
-                    (a) => a.visible && a.project === tableId && a.name.includes(`#${issue[1]}`),
-                );
-                if (found !== undefined) {
-                    return {
-                        projectId: tableId,
-                        projectName: tableProject!,
-                        activityId: found.id,
-                        activityName: found.name,
-                    };
-                }
+    for (const ref of block.refs) {
+        if (/#\d+$/.test(ref)) {
+            const issue = resolveRef(ids, block.repo, ref);
+            if (issue !== undefined) {
+                return issue;
             }
         }
     }
@@ -401,7 +500,13 @@ function mapBlock(ids: IdsValue, block: Block): Mapping | undefined {
         );
         const found = like ?? firstActivityOf(ids, tableId);
         if (found !== undefined) {
-            return { projectId: tableId, projectName: tableProject!, activityId: found.id, activityName: found.name };
+            return {
+                projectId: tableId,
+                projectName: tableProject!,
+                activityId: found.id,
+                activityName: found.name,
+                rule: "c",
+            };
         }
     }
 
@@ -420,12 +525,40 @@ function mapBlock(ids: IdsValue, block: Block): Mapping | undefined {
         activityId: found.id,
         activityName: found.name,
         note: "no card matched",
+        rule: "d",
     };
 }
 
-function describe(block: Block, mapping: Mapping): string {
-    const refs = block.refs.join(", ");
+/**
+ * True when a block would book by rule (c) or (d): no card or issue reference of the session resolves first.
+ * Exported so a check can call it.
+ */
+export function needsQuestion(ids: IdsValue, block: Block): boolean {
+    const rule = mapBlock(ids, block)?.rule;
+    return rule !== "a" && rule !== "b";
+}
+
+/**
+ * The entry's description: the repository, the branch, the typed reference (when any), and the block's
+ * references, plus the no-card note. A typed reference is passed here, not added to the block's stored refs.
+ * Exported so a check can call it.
+ */
+export function describe(block: Block, mapping: Mapping, reference?: string): string {
+    const refs = [...new Set([...(reference === undefined ? [] : [reference]), ...block.refs])].join(", ");
     return `[kimai-time-tracker] ${block.repo} @ ${block.branch}${refs === "" ? "" : ` — ${refs}`}${mapping.note === undefined ? "" : ` (${mapping.note})`}`.slice(0, 250);
+}
+
+/**
+ * The mapping and description of a block's booking: the dry-run record and the Kimai entry carry the same
+ * activity and description. Exported so a check can call it.
+ */
+export function booking(
+    ids: IdsValue,
+    block: Block,
+    reference?: string,
+): { mapping: Mapping; description: string } | undefined {
+    const mapping = mapBlock(ids, block, reference);
+    return mapping === undefined ? undefined : { mapping, description: describe(block, mapping, reference) };
 }
 
 // ─── The two writers: the hook's task runtime, and a digest request ─────────────────────────────────────────
@@ -565,11 +698,13 @@ async function findEntry(
 
 async function postBlock(writer: Writer, s: KimaiSettings, day: string, block: Block): Promise<void> {
     const ids = await resolveIds(writer, s);
-    const found = mapBlock(ids, block);
-    if (found === undefined) {
+    const reference = typedRef(block.session);
+    const booked = booking(ids, block, reference);
+    if (booked === undefined) {
         throw new Error(`no Kimai project or activity for ${block.repo}`);
     }
-    const description = describe(block, found);
+    const found = booked.mapping;
+    const description = booked.description;
 
     if (s.dry) {
         await writer.changeDay(day, (doc) => {
@@ -654,11 +789,23 @@ async function noticeFailure(writer: Writer, day: string, error: unknown): Promi
     }
 }
 
-async function processQueuedDay(writer: Writer, s: KimaiSettings, day: string): Promise<void> {
+async function processQueuedDay(writer: Writer, s: KimaiSettings, day: string, dayEnded = false): Promise<void> {
     const doc = await writer.readDay(day);
-    const queued = (doc?.blocks ?? []).filter((b) => b.state === "queued");
+    let blocks = doc?.blocks ?? [];
+    // A not-billable answer removes the session's held blocks before they post or make a dry-run record.
+    if (blocks.some((b) => !blockRemains(b, sessionQuestions.get(b.session)))) {
+        await writer.changeDay(day, (d) => {
+            d.blocks = d.blocks.filter((b) => blockRemains(b, sessionQuestions.get(b.session)));
+        });
+        blocks = blocks.filter((b) => blockRemains(b, sessionQuestions.get(b.session)));
+    }
+    const queued = blocks.filter((b) => b.state === "queued");
     for (const block of queued) {
-        if (postingLock.has(block.id)) {
+        if (
+            postingLock.has(block.id) ||
+            isNotBillable(block.session) ||
+            holdBlock(sessionQuestions.get(block.session), dayEnded)
+        ) {
             continue;
         }
         postingLock.add(block.id);
@@ -696,7 +843,8 @@ async function flushDay(writer: Writer, s: KimaiSettings, day: string): Promise<
             }
         }
     });
-    await processQueuedDay(writer, s, day);
+    // The day-end flush ignores the question hold: an unanswered card books by rules (c) and (d).
+    await processQueuedDay(writer, s, day, ended);
 }
 
 // ─── The fold: the afterTool hook is the durable writer (tasks 3.1 to 3.3) ─────────────────────────────────
@@ -754,35 +902,197 @@ async function fold(call: ToolHookCall, api: HookRuntime, context: Ctx): Promise
 
     const gapMs = s.gapMinutes * 60_000;
     const minMs = s.minMinutes * 60_000;
-    await writer.changeDay(day, (doc) => {
-        let open = doc.blocks.find((b) => b.state === "open" && b.session === session);
-        for (const at of times) {
-            if (open !== undefined && at - open.end > gapMs) {
-                open.state = open.end - open.begin < minMs ? "buffered" : "queued";
-                open = undefined;
+    const notBillable = isNotBillable(session);
+    if (!notBillable) {
+        await writer.changeDay(day, (doc) => {
+            let open = doc.blocks.find((b) => b.state === "open" && b.session === session);
+            for (const at of times) {
+                if (open !== undefined && at - open.end > gapMs) {
+                    open.state = open.end - open.begin < minMs ? "buffered" : "queued";
+                    open = undefined;
+                }
+                if (open === undefined) {
+                    open = {
+                        id: `${session}:${at}`,
+                        session,
+                        repo: info.repo,
+                        branch: info.branch,
+                        begin: at,
+                        end: at,
+                        refs: [],
+                        state: "open",
+                    };
+                    doc.blocks.push(open);
+                } else {
+                    open.end = at;
+                }
             }
-            if (open === undefined) {
-                open = {
-                    id: `${session}:${at}`,
-                    session,
-                    repo: info.repo,
-                    branch: info.branch,
-                    begin: at,
-                    end: at,
-                    refs: [],
-                    state: "open",
-                };
-                doc.blocks.push(open);
-            } else {
-                open.end = at;
+            if (open !== undefined) {
+                open.refs = refsFor(session, open.begin, open.branch, open.repo);
             }
-        }
-        if (open !== undefined) {
-            open.refs = refsFor(session, open.begin, open.branch, open.repo);
-        }
-    });
+        });
+    }
 
+    await askIfNeeded(call, api, writer, s, day, session);
     await processQueuedDay(writer, s, day);
+}
+
+// ─── The question card (tasks 2.1 and 2.2) ─────────────────────────────────────────────────────────────────
+
+/**
+ * Reads a typed answer as a reference: `FIZZY-142`, a bare `142`, a FIZZY card link, `#42`, `repo#42`, or a
+ * Gitea issue link, else `undefined`. Exported so a check can call it.
+ */
+export function parseAnswer(value: string, repo: string): string | undefined {
+    const text = String(value ?? "").trim();
+    if (text === "") {
+        return undefined;
+    }
+    const fizzy = /\bFIZZY-(\d+)\b/i.exec(text);
+    if (fizzy !== null) {
+        return `FIZZY-${fizzy[1]}`;
+    }
+    const repoIssue = /^([A-Za-z0-9][A-Za-z0-9_.-]*)#(\d+)$/.exec(text);
+    if (repoIssue !== null) {
+        return `${repoIssue[1]}#${repoIssue[2]}`;
+    }
+    const bareIssue = /^#(\d+)$/.exec(text);
+    if (bareIssue !== null) {
+        return `${repo}#${bareIssue[1]}`;
+    }
+    const issueLink = /\/([A-Za-z0-9][A-Za-z0-9_.-]*)\/issues\/(\d+)\b/i.exec(text);
+    if (issueLink !== null) {
+        return `${issueLink[1]}#${issueLink[2]}`;
+    }
+    const looseIssue = /\/issues\/(\d+)\b/i.exec(text);
+    if (looseIssue !== null) {
+        return `${repo}#${looseIssue[1]}`;
+    }
+    const cardLink = /\/cards\/(\d+)\b/i.exec(text);
+    if (cardLink !== null) {
+        return `FIZZY-${cardLink[1]}`;
+    }
+    const bareNumber = /^(\d+)$/.exec(text);
+    if (bareNumber !== null) {
+        return `FIZZY-${bareNumber[1]}`;
+    }
+    return undefined;
+}
+
+/**
+ * The session's question card: the 2 choice buttons, a typed answer, and an id unique while the card waits.
+ * Exported so a check can call it.
+ */
+export function questionCard(conversationId: ConversationId, taskId: TaskId, callId: string): AskRequest {
+    return {
+        conversationId,
+        id: `${taskId}:${callId}`,
+        taskId,
+        callId,
+        title: "Book this session's time?",
+        fields: [
+            {
+                name: "booking",
+                label: "Book this session's time to a card or issue?",
+                header: "Kimai",
+                choices: [
+                    { label: "Track it", description: "Book by today's rules: the repository table, or the fallback." },
+                    { label: "Not billable this session", description: "Book nothing for this session." },
+                ],
+                other: true,
+                placeholder: "Card or issue number, such as FIZZY-142 or #42",
+            },
+        ],
+        submit: "Send",
+    };
+}
+
+/** Applies the person's answer to the session in memory; the next durable writer books with it. */
+function applyAnswer(session: number, answer: AskAnswer, repo: string): void {
+    if (!answer.answered) {
+        // A declined card counts as no answer: book by today's rules, and do not ask again.
+        sessionQuestions.set(session, { state: "answered", answer: "tracking" });
+        return;
+    }
+    const value = String(answer.values["booking"] ?? "").trim();
+    if (value === "Track it") {
+        sessionQuestions.set(session, { state: "answered", answer: "tracking" });
+        return;
+    }
+    if (value === "Not billable this session") {
+        sessionQuestions.set(session, { state: "answered", answer: "not-billable" });
+        return;
+    }
+    const ref = parseAnswer(value, repo);
+    if (ref === undefined) {
+        // An unreadable answer is not accepted: the gate stays open and the blocks stay held.
+        return;
+    }
+    sessionQuestions.set(session, { state: "answered", answer: { ref } });
+}
+
+/**
+ * Opens the session's one question card when a closed block would book by rule (c) or (d). The hook does not
+ * await the card's answer; the answer is applied at the next durable writer.
+ */
+async function askIfNeeded(
+    call: ToolHookCall,
+    api: HookRuntime,
+    writer: Writer,
+    s: KimaiSettings,
+    day: string,
+    session: number,
+): Promise<void> {
+    if (sessionQuestions.has(session) || !askReady()) {
+        return;
+    }
+    const host = currentHost;
+    if (host === undefined) {
+        return;
+    }
+    const doc = await writer.readDay(day);
+    const closed = (doc?.blocks ?? []).filter(
+        (b) => b.session === session && (b.state === "buffered" || b.state === "queued"),
+    );
+    if (closed.length === 0) {
+        return;
+    }
+    let ids: IdsValue;
+    try {
+        ids = await resolveIds(writer, s);
+    } catch {
+        // Kimai's ids are not available: no card, and posting reports the failure as it does today.
+        return;
+    }
+    const hit = closed.find((b) => needsQuestion(ids, b));
+    if (hit === undefined) {
+        return;
+    }
+    const request = questionCard(api.conversationId, api.taskId, call.id);
+    sessionQuestions.set(session, { state: "waiting" });
+    try {
+        // BACKGROUND_CONTEXT: the hook's own context aborts when the tool task's invocation ends.
+        void host
+            .ask(request, BACKGROUND_CONTEXT)
+            .then(
+                (answer) => {
+                    if (sessionQuestions.get(session)?.state === "waiting") {
+                        applyAnswer(session, answer, hit.repo);
+                    }
+                },
+                () => {
+                    if (sessionQuestions.get(session)?.state === "waiting") {
+                        // A failed ask books as today, and the session is not asked again.
+                        sessionQuestions.set(session, { state: "answered", answer: "tracking" });
+                    }
+                },
+            )
+            .catch(() => {
+                // An answer handler never touches the session's work.
+            });
+    } catch {
+        sessionQuestions.set(session, { state: "answered", answer: "tracking" });
+    }
 }
 
 const trackerHook = hook(ToolTask, {
@@ -809,7 +1119,7 @@ type DigestRow = {
     heldReasons: string[];
 };
 
-function digestRows(blocks: readonly Block[]): DigestRow[] {
+export function digestRows(blocks: readonly Block[]): DigestRow[] {
     const rows = new Map<string, DigestRow>();
     for (const b of blocks) {
         if (b.state === "open") {

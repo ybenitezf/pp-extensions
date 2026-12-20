@@ -34,7 +34,9 @@ tick their parent session's clock and book under its mapping.
 
 ## The mapping order
 
-Each block maps to a Kimai project and activity by the first rule that resolves:
+A card or issue that the person typed into the session's question card comes before the rules below, and resolves as
+a FIZZY card or a Gitea issue reference does. Each block maps to a Kimai project and activity by the first rule that
+resolves:
 
 1. A `FIZZY-<number>` reference in the branch or the session's text maps to the activity that carries that card.
 2. A Gitea issue reference (`repo#42`, or a bare `#42` in the repository's context) maps to an activity of the
@@ -47,6 +49,31 @@ Each block maps to a Kimai project and activity by the first rule that resolves:
    unknown repository — and the entry's description says that no card matched.
 
 Project and activity ids are resolved from Kimai once and cached; a settings change clears the cache.
+
+## The question card
+
+The first time a block of a billable session would book by the repository table or the fallback — no FIZZY card and
+no issue reference resolves — the module shows the person Pi works for one question card for that session, titled
+"Book this session's time?". A branch with a FIZZY card or an issue reference that resolves shows no card. The module
+asks at most once per session.
+
+The card has one field with 2 choices and a typed answer:
+
+- **Track it** books the session by the rules above, the same as today.
+- **Not billable this session** books nothing for the session: its held blocks are removed, and later blocks of the
+  session produce no entry and no dry-run record, until the session ends. Entries it already posted stay in Kimai.
+- A typed answer names a card or an issue: `FIZZY-142`, a bare `142`, a pasted FIZZY card link, `#42`, `repo#42`,
+  or a Gitea issue link. The typed reference is the first mapping rule of that session, and the entry's description
+  names it.
+
+The answer applies to that session only. It is not remembered for another session or as a per-repository default,
+and it is kept in memory only: a restart drops it, and held blocks then book by the rules above at the day-end flush.
+While the card waits, the session's unmatched blocks are held and not posted, and the digest shows their time as
+held. The answer applies at the next fold or digest request, in live and dry-run mode. When the day ends with no
+answer, the day-end flush books the held blocks by the repository table or the fallback.
+
+The card needs `host.ask` with choice fields, which Pi Pocket 0.27 added. On an older server the module shows no
+card and books every block as it does without it. The card never delays or stops a run, a tool call, or a message.
 
 ## Dry run and the digest
 
